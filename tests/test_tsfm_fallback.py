@@ -457,3 +457,30 @@ def test_bad_clamps_are_refused():
     for clamp in ((np.ones(2), np.zeros(2)), (np.zeros(3), np.ones(3)), (np.zeros(2), np.array([1.0, np.inf]))):
         with pytest.raises(ValueError, match="clamp"):
             ForecastFallbackDetector(ZeroForecaster(), 10, np.ones(2), clamp=clamp)
+
+
+def test_diverged_scores_are_finite_and_ranked_highest():
+    """The literal rule at 128x16 on SWaT: runaway forecasts near float32's
+    limit, then NaN and inf. Scores must stay numbers for ROC-AUC, rank those
+    rows highest, and keep NaN for rows that were not scored."""
+    import sys
+    from pathlib import Path
+    from sklearn.metrics import roc_auc_score
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments" / "tsfm"))
+    from run_swat_chronos2_ff import rank_diverged_highest, row_scores
+
+    x = np.zeros((8, 4), np.float32)
+    rows = np.arange(1, 7)
+    pred = np.zeros((6, 4), np.float32)
+    pred[0] = 3e38                              # finite, but a float32 sum would overflow
+    pred[1, 0], pred[2, 0], pred[3, 0] = np.nan, np.inf, -np.inf
+    pred[4] = 1.0
+    with np.errstate(over="ignore"):
+        assert not np.isfinite(np.abs(pred - x[rows]).mean(axis=1)[0])   # the old float32 score
+    test = row_scores(8, rows, pred, x)
+    assert np.isclose(test[1], 3e38, rtol=1e-6) and test[5] == 1.0
+    val = row_scores(8, rows, np.full((6, 4), 0.5, np.float32), x)
+    assert rank_diverged_highest(val, test, rows, rows) == (0, 3)
+    assert np.isnan(test[[0, 7]]).all() and np.isfinite(test[rows]).all()
+    assert test[2] == test[3] == test[4] > test[1] > test[5]
+    roc_auc_score(np.arange(6) % 2 == 0, test[rows])   # what crashed the lab run

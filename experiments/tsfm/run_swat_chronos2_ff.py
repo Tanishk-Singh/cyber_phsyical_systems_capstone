@@ -41,7 +41,9 @@ What it writes (results/ is git-ignored)
     thresholds.json          both kinds of thresholds and how they were made
     cache_train/             plain forecasts for the thresholds (resumable chunks)
     lowe/, bounded/, clamped/  one folder per variant:
-      val_scores.npy, test_scores.npy   one score per row (NaN = not scored)
+      val_scores.npy, test_scores.npy   one score per row (NaN = not scored; a
+                             row whose score was not a finite number is
+                             ranked above all others, see rank_diverged_highest)
       val_fallback.npy, test_fallback.npy
                              sensors in fallback at each row (-1 = not scored)
       state_val/, state_test/  fallback state (resumable checkpoints)
@@ -142,6 +144,32 @@ def fallback_counts(n, rows, fallback):
     return counts
 
 
+def row_scores(n, rows, pred, x):
+    """One score per row of x (NaN = not scored): the mean absolute error over
+    the sensors, summed in float64 because a float32 sum overflows once the
+    literal rule's runaway forecasts near float32's limit (about 3.4e38)."""
+    scores = np.full(n, np.nan)
+    scores[rows] = np.abs(pred.astype(np.float64) - x[rows]).mean(axis=1)
+    return scores
+
+
+def rank_diverged_highest(val, test, val_rows, test_rows):
+    """Scored rows without a finite score (the literal rule at 128x16: runaway
+    forecasts passed float32's limit and the model then forecast NaN) get one
+    value above every finite score of the variant, in place: a detector whose
+    output stopped being a number raises an alarm. NaN keeps meaning 'not
+    scored' for Step B6. Returns how many rows that was (val, test)."""
+    scored = np.r_[val[val_rows], test[test_rows]]
+    finite = scored[np.isfinite(scored)]
+    top = max(2 * finite.max(), 1.0) if len(finite) else 1.0
+    counts = []
+    for scores, rows in ((val, val_rows), (test, test_rows)):
+        bad = rows[~np.isfinite(scores[rows])]
+        scores[bad] = top
+        counts.append(int(len(bad)))
+    return tuple(counts)
+
+
 def training_range(split):
     """(low, high): each column's smallest and largest value on the
     Normal-file training rows, scaled; the clamp range of addition C."""
@@ -200,10 +228,10 @@ def run_variant(split, raw_labels, forecaster, mode, context, horizon, threshold
     test_pred, test_fb = det.run(split.test, test_rows, cache_dir=out / "state_test")
     seconds = time.perf_counter() - start
 
-    val = np.full(len(split.normal), np.nan)
-    val[val_rows] = np.abs(val_pred - split.normal[val_rows]).mean(axis=1)
-    test = np.full(len(split.test), np.nan)
-    test[test_rows] = np.abs(test_pred - split.test[test_rows]).mean(axis=1)
+    val = row_scores(len(split.normal), val_rows, val_pred, split.normal)
+    test = row_scores(len(split.test), test_rows, test_pred, split.test)
+    first_diverged = test_rows[~np.isfinite(test[test_rows])][:1].tolist()
+    diverged = rank_diverged_highest(val, test, val_rows, test_rows)
     np.save(out / "val_scores.npy", val)
     np.save(out / "test_scores.npy", test)
     np.save(out / "val_fallback.npy", fallback_counts(len(split.normal), val_rows, val_fb))
@@ -218,6 +246,9 @@ def run_variant(split, raw_labels, forecaster, mode, context, horizon, threshold
                "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
                "val_rows": int(len(val_rows)), "test_rows": int(len(test_rows)),
                "minutes_this_run": seconds / 60,
+               # rows whose score was not a finite number, ranked above every other (rank_diverged_highest)
+               "diverged_rows": {"val": diverged[0], "test": diverged[1]},
+               "first_diverged_test_row": first_diverged[0] if first_diverged else None,
                "val_score_p99_9": float(np.percentile(val[val_rows], 99.9)),
                "val_score_max": float(val[val_rows].max()),
                # share of (row, sensor) pairs in fallback, and of rows with any sensor in fallback
@@ -233,7 +264,9 @@ def run_variant(split, raw_labels, forecaster, mode, context, horizon, threshold
           f"(original labels {s['roc_auc_original_labels']:.3f}) | mean score attack "
           f"{s['mean_score_attack_rows']:.3f} vs normal {s['mean_score_normal_rows']:.3f} | rows with a "
           f"sensor in fallback: validation {r['val']:.1%}, test normal {r['test_normal']:.1%}, "
-          f"test attack {r['test_attack']:.1%}")
+          f"test attack {r['test_attack']:.1%}"
+          + (f" | DIVERGED: {diverged[0]:,} validation and {diverged[1]:,} test rows had no finite score "
+             f"(ranked highest)" if any(diverged) else ""))
 
 
 def run_setting(split, raw_labels, forecaster, mode, context, horizon, variants, deadline):
