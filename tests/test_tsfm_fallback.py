@@ -484,3 +484,21 @@ def test_diverged_scores_are_finite_and_ranked_highest():
     assert np.isnan(test[[0, 7]]).all() and np.isfinite(test[rows]).all()
     assert test[2] == test[3] == test[4] > test[1] > test[5]
     roc_auc_score(np.arange(6) % 2 == 0, test[rows])   # what crashed the lab run
+
+
+def test_unclamped_states_saved_before_the_clamp_existed_still_resume(tmp_path):
+    """The lab's literal-rule state for 128x16 was saved by the version before
+    addition C, whose manifest has no clamp key: an unclamped run computes the
+    same thing, so it must accept that state. A manifest that does differ by a
+    key must name it."""
+    import json
+    x, rows = held_attack(), np.arange(50, 1000)
+    det = lambda: ForecastFallbackDetector(MeanForecaster(), 50, np.full(2, 0.1), verbose=False)
+    full = det().run(x, rows, cache_dir=tmp_path)
+    path = tmp_path / "manifest.json"
+    assert "fallback_clamp_sha1" not in json.loads(path.read_text())
+    again = det().run(x, rows, cache_dir=tmp_path)
+    assert np.array_equal(full[0], again[0]) and np.array_equal(full[1], again[1])
+    path.write_text(json.dumps({**json.loads(path.read_text()), "fallback_clamp_sha1": None}))
+    with pytest.raises(ValueError, match=r"\['fallback_clamp_sha1'\]"):
+        det().run(x, rows, cache_dir=tmp_path)

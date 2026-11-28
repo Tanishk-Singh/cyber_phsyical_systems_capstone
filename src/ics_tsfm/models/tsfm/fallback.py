@@ -242,11 +242,14 @@ class ForecastFallbackDetector(ForecastDetector):
         self.checkpoint_minutes = checkpoint_minutes
 
     def config(self) -> dict:
-        return {**super().config(), "fallback_trigger": self.trigger,
-                "fallback_per_lead": self.thresholds.ndim == 2, "fallback_max_rows": self.max_fallback,
-                "fallback_clamp_sha1": (None if self.clamp is None
-                                        else hashlib.sha1(np.ascontiguousarray(self.clamp)).hexdigest()),
-                "fallback_thresholds_sha1": hashlib.sha1(np.ascontiguousarray(self.thresholds)).hexdigest()}
+        config = {**super().config(), "fallback_trigger": self.trigger,
+                  "fallback_per_lead": self.thresholds.ndim == 2, "fallback_max_rows": self.max_fallback,
+                  "fallback_thresholds_sha1": hashlib.sha1(np.ascontiguousarray(self.thresholds)).hexdigest()}
+        # only when clamped: an unclamped run computes exactly what it did before
+        # addition C existed, so its saved states (and their manifests) stay valid
+        if self.clamp is not None:
+            config["fallback_clamp_sha1"] = hashlib.sha1(np.ascontiguousarray(self.clamp)).hexdigest()
+        return config
 
     def _manifest(self, x: np.ndarray, rows: np.ndarray) -> dict:
         manifest = super()._manifest(x, rows)

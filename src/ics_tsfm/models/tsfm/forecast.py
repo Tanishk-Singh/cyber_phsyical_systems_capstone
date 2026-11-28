@@ -192,7 +192,8 @@ class ForecastDetector:
         if path.exists():
             saved = json.loads(path.read_text())
             if saved != manifest:
-                changed = sorted(k for k in manifest.keys() | saved.keys() if saved.get(k) != manifest.get(k))
+                changed = sorted(k for k in manifest.keys() | saved.keys()
+                                 if k not in saved or k not in manifest or saved[k] != manifest[k])
                 raise ValueError(f"{cache_dir} holds a different run (differs in {changed}); "
                                  "delete it or pass another cache_dir")
         else:
