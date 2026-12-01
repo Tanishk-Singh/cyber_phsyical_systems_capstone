@@ -30,10 +30,17 @@ score. The CNN's validation rows exclude samples whose history crosses a
 training block (the Phase A purge, needed because it was trained); the
 zero-shot Chronos-2 learned nothing, so it scores every validation row.
 
+Controls (experiments/tsfm/run_swat_controls.py, any found): the clock
+(score = seconds since the run started) joins every group like a baseline;
+read only its VUS-PR and ROC-AUC (its alarm columns mean nothing, see that
+script). The forecaster controls (last value, context mean; plain and every
+fallback variant) are grouped like the Chronos-2 setting they mirror.
+
 Reads
   results/pca/{plain,windowed_w50}/, results/cnn/seed{0,1,2}/   (Phase A)
   results/tsfm/chronos2/<setting>/                              (Step B4, any found)
   results/tsfm/chronos2_ff/<setting>/<variant>/                 (Step B5, any found)
+  results/tsfm/controls/                                        (controls, any found)
 Writes (git-ignored) results/tsfm_eval/: overall.csv, per_type.csv,
 per_attack.csv, groups.json, cache/ (VUS results; reruns are fast and only
 compute what is new, e.g. after more per-sensor settings arrive).
@@ -67,7 +74,17 @@ TSFM_RUNS = {   # display label: summary files to look for, under results/tsfm/
     "Chronos-2 FF-Lowe": "chronos2_ff/*/lowe/summary.json",         # Step B5, the published rule
     "Chronos-2 FF-bounded": "chronos2_ff/*/bounded/summary.json",   # Step B5, ours (additions A + B)
     "Chronos-2 FF-clamped": "chronos2_ff/*/clamped/summary.json",   # Step B5, ours (additions A + C)
+    # controls (run_swat_controls.py): the same detectors with a forecaster that has no skill
+    "Last value": "controls/last_value/*/summary.json",
+    "Last value FF-Lowe": "controls/last_value_ff/*/lowe/summary.json",
+    "Last value FF-bounded": "controls/last_value_ff/*/bounded/summary.json",
+    "Last value FF-clamped": "controls/last_value_ff/*/clamped/summary.json",
+    "Context mean": "controls/context_mean/*/summary.json",
+    "Context mean FF-Lowe": "controls/context_mean_ff/*/lowe/summary.json",
+    "Context mean FF-bounded": "controls/context_mean_ff/*/bounded/summary.json",
+    "Context mean FF-clamped": "controls/context_mean_ff/*/clamped/summary.json",
 }
+CLOCK = RESULTS / "tsfm" / "controls" / "clock"   # control in every group: seconds since the run started
 OUT_DIR = RESULTS / "tsfm_eval"
 CACHE = OUT_DIR / "cache"
 BASELINES = {
@@ -82,8 +99,9 @@ TYPES = ("SSSP", "SSMP", "MSMP")
 
 
 def chronos_settings():
-    """{display name: (folder, context)} for every finished Chronos-2 setting,
-    e.g. "Chronos-2 joint 128x32" and "Chronos-2 FF-bounded joint 128x32"."""
+    """{display name: (folder, context)} for every finished setting of
+    Chronos-2 and of the forecaster controls, e.g. "Chronos-2 joint 128x32",
+    "Chronos-2 FF-bounded joint 128x32" and "Last value FF-clamped joint 128x32"."""
     found = {}
     for label, pattern in TSFM_RUNS.items():
         for summary in sorted((RESULTS / "tsfm").glob(pattern)):
@@ -114,19 +132,20 @@ def main():
     type_of_row = np.where(is_attack, pd.Series(attack_of_row).map(types["type"]).fillna("").to_numpy(), "normal")
 
     chronos = chronos_settings()
+    controls = {"Clock (s since run start)": CLOCK} if (CLOCK / "summary.json").exists() else {}
     groups = {}
     for name, (folder, context) in chronos.items():
         groups.setdefault(max(CNN_HISTORY, context), {}).update({name: folder})
     scores = {name: (np.load(d / "val_scores.npy"), np.load(d / "test_scores.npy"))
-              for name, d in {**BASELINES, **{n: f for n, (f, _) in chronos.items()}}.items()}
+              for name, d in {**BASELINES, **controls, **{n: f for n, (f, _) in chronos.items()}}.items()}
     w = DEFAULT_PERSISTENCE
-    print(f"{len(chronos)} Chronos-2 settings found; rule: tau = highest validation score, "
-          f"persistence w = {w} s\n")
+    print(f"{len(chronos)} settings found (Chronos-2 and forecaster controls), clock control "
+          f"{'found' if controls else 'NOT found'}; rule: tau = highest validation score, persistence w = {w} s\n")
 
     # ---- pass 1: shared rows, alarms and every series that needs a VUS
     plan, jobs, group_info = [], {}, {}
     for history, members in sorted(groups.items()):
-        models = {**BASELINES, **members}
+        models = {**BASELINES, **controls, **members}
         scored = np.logical_and.reduce([~np.isnan(scores[n][1]) for n in models])
         mask_id = hashlib.sha1(np.packbits(scored)).hexdigest()[:10]
         ranges = [r for r in CORRECTED_ATTACK_RANGES if scored[r[0]:r[1]].any()]

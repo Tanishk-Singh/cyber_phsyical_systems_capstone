@@ -116,6 +116,25 @@ class LastValueForecaster:
         return {"forecaster": "last_value"}
 
 
+class ContextMeanForecaster:
+    """Predicts that every sensor returns to its mean over the context.
+
+    The opposite extreme to LastValueForecaster: it ignores where the plant is
+    right now and follows a change only as the change fills the context. Used
+    with LastValueForecaster as a control for Chronos-2 (Phase B, Step B6):
+    what a forecaster with no skill scores under the same detector.
+    """
+
+    def predict(self, contexts: np.ndarray, horizon: int) -> np.ndarray:
+        # contiguous rows: every row is summed the same way whatever the batch,
+        # so the result does not depend on how origins are batched
+        mean = np.ascontiguousarray(contexts, np.float32).mean(axis=-1, keepdims=True)
+        return np.repeat(mean, horizon, axis=-1)
+
+    def config(self) -> dict:
+        return {"forecaster": "context_mean"}
+
+
 def origins(rows: np.ndarray, horizon: int) -> tuple[np.ndarray, np.ndarray]:
     """For each row: the index (into `rows`) of the origin it is forecast from,
     and its lead (0 = the origin row itself). See the worked example above.

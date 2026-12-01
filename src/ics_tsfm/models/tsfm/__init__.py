@@ -7,8 +7,9 @@ protocol.
 """
 from ics_tsfm.models.tsfm.fallback import (FF_PERCENTILE, FF_TRIGGER, ForecastFallbackDetector,
                                            fallback_thresholds, spread_blocks)
-from ics_tsfm.models.tsfm.forecast import (ForecastDetector, Forecaster, LastValueForecaster,
-                                           TimeLimitReached, origins)
+from ics_tsfm.models.tsfm.forecast import (ContextMeanForecaster, ForecastDetector, Forecaster,
+                                           LastValueForecaster, TimeLimitReached, origins)
 
-__all__ = ["FF_PERCENTILE", "FF_TRIGGER", "ForecastDetector", "ForecastFallbackDetector", "Forecaster",
-           "LastValueForecaster", "TimeLimitReached", "fallback_thresholds", "origins", "spread_blocks"]
+__all__ = ["ContextMeanForecaster", "FF_PERCENTILE", "FF_TRIGGER", "ForecastDetector",
+           "ForecastFallbackDetector", "Forecaster", "LastValueForecaster", "TimeLimitReached",
+           "fallback_thresholds", "origins", "spread_blocks"]

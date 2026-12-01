@@ -104,8 +104,9 @@ from ics_tsfm.models.tsfm.chronos2 import Chronos2Forecaster
 from ics_tsfm.models.tsfm.fallback import MIN_THRESHOLD
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_swat_chronos2 import (REPO_ROOT, SMOKE_DIR, SWAT_DIR, Tee, chunk_origins, n_origins,  # noqa: E402
-                               parse_settings, sanity, scored_rows, setting_name, smoke_rows, stop_time)
+from run_swat_chronos2 import (REPO_ROOT, SMOKE_DIR, SWAT_DIR, Tee, chunk_origins, device_of,  # noqa: E402
+                               n_origins, parse_settings, sanity, scored_rows, setting_name, smoke_rows,
+                               stop_time)
 
 OUT_DIR = REPO_ROOT / "results" / "tsfm" / "chronos2_ff"
 TRAIN_ROWS_PER_LEAD = 30_000
@@ -242,8 +243,7 @@ def run_variant(split, raw_labels, forecaster, mode, context, horizon, threshold
                "mode": mode, "context": context, "horizon": horizon, **det.config(),
                "fallback_percentile": FF_PERCENTILE,
                "fallback_train_rows": json.loads((out.parent / "thresholds.json").read_text())["train_rows"],
-               "batch_series": forecaster.batch_size,
-               "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+               "batch_series": forecaster.batch_size, "device": device_of(forecaster),
                "val_rows": int(len(val_rows)), "test_rows": int(len(test_rows)),
                "minutes_this_run": seconds / 60,
                # rows whose score was not a finite number, ranked above every other (rank_diverged_highest)
@@ -269,9 +269,9 @@ def run_variant(split, raw_labels, forecaster, mode, context, horizon, threshold
              f"(ranked highest)" if any(diverged) else ""))
 
 
-def run_setting(split, raw_labels, forecaster, mode, context, horizon, variants, deadline):
+def run_setting(split, raw_labels, forecaster, mode, context, horizon, variants, deadline, out_dir=OUT_DIR):
     name = setting_name(mode, context, horizon, forecaster.dtype)
-    out = OUT_DIR / name
+    out = out_dir / name
     todo = [v for v in variants if not (out / v / "summary.json").exists()]
     if not todo:
         print(f"\n{name}: already done ({', '.join(variants)}), skipped")

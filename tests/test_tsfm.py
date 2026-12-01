@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from ics_tsfm.data.windows import contiguous_anchors
-from ics_tsfm.models.tsfm import ForecastDetector, LastValueForecaster, TimeLimitReached, origins
+from ics_tsfm.models.tsfm import (ContextMeanForecaster, ForecastDetector, LastValueForecaster,
+                                  TimeLimitReached, origins)
 
 
 class OldestValueForecaster:
@@ -215,3 +216,35 @@ def test_a_cache_folder_refuses_a_different_run(tmp_path):
         ForecastDetector(LastValueForecaster(), 20, horizon=4, verbose=False).predict(x, rows, cache_dir=tmp_path)
     with pytest.raises(ValueError, match="x_sha1"):
         ForecastDetector(LastValueForecaster(), 20, verbose=False).predict(x + 1, rows, cache_dir=tmp_path)
+
+
+# --- the controls of Step B6 ----------------------------------------------------------
+def test_context_mean_forecasts_the_mean_of_exactly_the_context():
+    x = np.arange(40, dtype=np.float32)[:, None] * np.array([1, 10], np.float32)
+    rows = np.arange(10, 40)
+    pred = ForecastDetector(ContextMeanForecaster(), context=4, horizon=3).predict(x, rows)
+    origin = rows - origins(rows, 3)[1]
+    expected = (origin - 2.5)[:, None] * np.array([1, 10])   # mean of rows origin-4 .. origin-1
+    np.testing.assert_allclose(pred, expected, rtol=1e-6)
+
+
+def test_context_mean_does_not_depend_on_the_batching():
+    x = np.random.default_rng(0).normal(size=(500, 3)).astype(np.float32)
+    rows = np.arange(64, 500)
+    preds = [ForecastDetector(ContextMeanForecaster(), 64, 1, batch_size=b).predict(x, rows) for b in (1, 7, 256)]
+    assert np.array_equal(preds[0], preds[1]) and np.array_equal(preds[0], preds[2])
+
+
+def test_seconds_into_runs_matches_the_worked_example_in_the_docstring():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments" / "tsfm"))
+    from run_swat_controls import seconds_into_runs
+
+    t = np.datetime64("2015-12-28T10:00:00") + np.array([0, 1, 2, 3, 85, 86, 87]).astype("timedelta64[s]")
+    keep = np.array([False, True, True, True, True, True, False])
+    np.testing.assert_array_equal(seconds_into_runs(t, keep), [np.nan, 0, 1, 2, 0, 1, np.nan])
+    # no gap, but a training row between two validation runs: the clock restarts
+    t = np.datetime64("2015-12-28T10:00:00") + np.arange(7).astype("timedelta64[s]")
+    keep = np.array([True, True, False, True, True, True, True])
+    np.testing.assert_array_equal(seconds_into_runs(t, keep), [0, 1, np.nan, 0, 1, 2, 3])

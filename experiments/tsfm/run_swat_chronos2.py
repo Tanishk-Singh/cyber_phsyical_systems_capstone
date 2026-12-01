@@ -139,6 +139,15 @@ def setting_name(mode, context, horizon, dtype):
     return f"{mode}_I{context}_H{horizon}_{dtype}"
 
 
+def device_of(forecaster):
+    """Where the forecasts were made: the forecaster's own `device` if it has
+    one (the numpy controls), else the GPU if there is one."""
+    device = getattr(forecaster, "device", None)
+    if device is not None:
+        return str(device)
+    return torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+
+
 def sanity(scores, rows, labels, raw_labels):
     s, y, y_raw = scores[rows], labels[rows], raw_labels[rows]
     return {"roc_auc": float(roc_auc_score(y, s)),
@@ -156,9 +165,9 @@ def chunk_origins(context):
     return 8192 if context < 1024 else 2048
 
 
-def run_setting(split, raw_labels, forecaster, mode, context, horizon, deadline):
+def run_setting(split, raw_labels, forecaster, mode, context, horizon, deadline, out_dir=OUT_DIR):
     name = setting_name(mode, context, horizon, forecaster.dtype)
-    out = OUT_DIR / name
+    out = out_dir / name
     if (out / "summary.json").exists():
         print(f"\n{name}: already done, skipped")
         return
@@ -181,8 +190,7 @@ def run_setting(split, raw_labels, forecaster, mode, context, horizon, deadline)
     np.save(out / "test_scores.npy", test)
 
     summary = {"setting": name, "mode": mode, "context": context, "horizon": horizon,
-               **det.config(), "batch_series": forecaster.batch_size,
-               "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+               **det.config(), "batch_series": forecaster.batch_size, "device": device_of(forecaster),
                "val_rows": int(len(val_rows)), "test_rows": int(len(test_rows)),
                "minutes_this_run": seconds / 60,
                "val_score_p99_9": float(np.percentile(val[val_rows], 99.9)),
