@@ -50,44 +50,11 @@ validation error (the plant drifts between the two recordings), and the swap
 would be measured against that drift. The detectors never see this fit: they
 stay trained on the Normal file only.
 """
-from dataclasses import dataclass
-
 import numpy as np
 from scipy.ndimage import uniform_filter1d
-from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.linear_model import LinearRegression
 
-
-@dataclass
-class Decomposition:
-    """y = L(X) + N(X) + e for one target column, fit on training rows."""
-    target: int
-    drivers: np.ndarray              # column indices of X (every other column)
-    linear: LinearRegression
-    nonlinear: HistGradientBoostingRegressor
-
-    def parts(self, x: np.ndarray, rows) -> tuple[np.ndarray, np.ndarray]:
-        """(L(X), N(X)) at the given rows of x."""
-        drivers = x[rows][:, self.drivers]
-        return self.linear.predict(drivers), self.nonlinear.predict(drivers)
-
-    def residual(self, x: np.ndarray, rows) -> np.ndarray:
-        """e = y - L(X) - N(X): the oracle's error."""
-        lin, nl = self.parts(x, rows)
-        return x[rows, self.target] - lin - nl
-
-
-def fit_decomposition(x: np.ndarray, target: int, rows: np.ndarray, max_rows: int = 100_000,
-                      seed: int = 0) -> Decomposition:
-    """Fit L on all `rows`, then N on L's residual. N uses a random subset of
-    at most `max_rows` rows (the trees gain little from more and fit in
-    seconds); L uses all of them, so N's residual is exactly the one L leaves."""
-    drivers = np.array([c for c in range(x.shape[1]) if c != target])
-    X, y = x[rows][:, drivers], x[rows, target]
-    linear = LinearRegression().fit(X, y)
-    pick = np.random.default_rng(seed).permutation(len(rows))[:max_rows]
-    nonlinear = HistGradientBoostingRegressor(random_state=seed).fit(X[pick], (y - linear.predict(X))[pick])
-    return Decomposition(target, drivers, linear, nonlinear)
+# the decomposition is shared with the fair cross-sensor detector
+from ics_tsfm.models.cross_sensor import Decomposition, fit_decomposition
 
 
 def explained(y: np.ndarray, prediction: np.ndarray) -> float:

@@ -11,6 +11,12 @@ tau) and the fallback thresholds are read from that model's earlier run:
                Forecast Fallback (results/tsfm/controls/)
   chronos2     Chronos-2 joint and alone, plain, and joint with clamped
                Forecast Fallback (results/tsfm/chronos2*/); needs a GPU
+  cross_sensor the fair version of the oracle (ics_tsfm.models.cross_sensor):
+               every continuous sensor predicted from the other columns,
+               fit on Normal-file training rows like every other detector,
+               told nothing about the attack; new, so it also scores the
+               original Attack file (results/cross_sensor/), the reference
+               of its paired AUC (1-2 min, CPU)
 Chronos-2 and the controls run at two settings, 128x32 and 64x16. The oracle
 was scored by build_nonlinear_swap.py.
 
@@ -19,7 +25,7 @@ test_scores.npy, summary.json}; a model whose summary.json exists is skipped.
 
 Run from the repo root after build_nonlinear_swap.py:
 
-    python experiments/injection/score_nonlinear_swap.py                    # pca cnn controls
+    python experiments/injection/score_nonlinear_swap.py                    # pca cnn controls cross_sensor
     python experiments/injection/score_nonlinear_swap.py --parts chronos2
 """
 import argparse
@@ -32,8 +38,9 @@ from pathlib import Path
 import numpy as np
 
 from ics_tsfm.data.swat import load_swat_attack, load_swat_normal
-from ics_tsfm.data.swat_preprocess import prepare_swat
+from ics_tsfm.data.swat_preprocess import is_actuator, prepare_swat
 from ics_tsfm.models.cnn import CNNDetector
+from ics_tsfm.models.cross_sensor import CrossSensorDetector
 from ics_tsfm.models.pca import PCADetector
 from ics_tsfm.models.tsfm import ContextMeanForecaster, ForecastDetector, LastValueForecaster
 
@@ -49,7 +56,8 @@ SCORES = SWAP_DIR / "scores"
 SETTINGS = [(128, 32), (64, 16)]
 CONTROLS = {"last_value": ("Last value", LastValueForecaster),
             "context_mean": ("Context mean", ContextMeanForecaster)}
-PARTS = ("pca", "cnn", "controls", "chronos2")
+PARTS = ("pca", "cnn", "controls", "chronos2", "cross_sensor")
+CROSS_SENSOR_DIR = RESULTS / "cross_sensor"
 
 
 def save(slug, name, val, test, **info):
@@ -91,6 +99,28 @@ def run_cnn(split, x):
              source=str(src.relative_to(REPO_ROOT)), minutes=(time.perf_counter() - start) / 60)
 
 
+def run_cross_sensor(split, x):
+    slug = "cross_sensor"
+    if done(slug):
+        return
+    start = time.perf_counter()
+    targets = [i for i, c in enumerate(split.columns) if not is_actuator(c)]
+    train, val = split.anchors(0)
+    det = CrossSensorDetector(targets).fit(split.normal, train, val)
+    rows = split.test_rows([0])
+    val_scores = det.score_series(split.normal, val)
+    # the original Attack file: the reference for the paired AUC (and a Phase-A-style run of its own)
+    CROSS_SENSOR_DIR.mkdir(parents=True, exist_ok=True)
+    np.save(CROSS_SENSOR_DIR / "val_scores.npy", val_scores)
+    np.save(CROSS_SENSOR_DIR / "test_scores.npy", det.score_series(split.test, rows))
+    info = {"targets": [split.columns[t] for t in targets], "spread_on_validation": det.spread_.tolist()}
+    (CROSS_SENSOR_DIR / "summary.json").write_text(json.dumps({"model": "Cross-sensor (fair oracle)", **info},
+                                                              indent=2))
+    save(slug, "Cross-sensor (fair oracle)", val_scores, det.score_series(x, rows),
+         source=str(CROSS_SENSOR_DIR.relative_to(REPO_ROOT)), **info,
+         minutes=(time.perf_counter() - start) / 60)
+
+
 def run_forecaster(split, x, forecaster, label, slug_prefix, plain_dirs, ff_dir):
     """Plain (each mode in plain_dirs) and clamped-fallback (joint) scores of
     one forecaster at every setting. plain_dirs: {mode: folder holding that
@@ -125,7 +155,7 @@ def run_forecaster(split, x, forecaster, label, slug_prefix, plain_dirs, ff_dir)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--parts", nargs="+", choices=PARTS, default=["pca", "cnn", "controls"])
+    parser.add_argument("--parts", nargs="+", choices=PARTS, default=["pca", "cnn", "controls", "cross_sensor"])
     args = parser.parse_args()
     warnings.simplefilter("ignore")
 
@@ -149,6 +179,9 @@ def main():
             folder = RESULTS / "tsfm" / "controls"
             run_forecaster(split, x, plain_control(cls), label, key, {"joint": folder / key},
                            folder / f"{key}_ff")
+    if "cross_sensor" in args.parts:
+        print("\nCross-sensor (fair oracle)")
+        run_cross_sensor(split, x)
     if "chronos2" in args.parts:
         from ics_tsfm.models.tsfm.chronos2 import Chronos2Forecaster
         print("\nChronos-2")
