@@ -113,6 +113,20 @@ class PCADetector:
             done += len(batch)
         return scores
 
+    def sensor_errors(self, x: np.ndarray, anchors: np.ndarray, batch_size: int = 4096) -> np.ndarray:
+        """(len(anchors), n_columns): each column's share of the score, its
+        squared leftover summed over the window's rows. Summing over the
+        columns gives back score()."""
+        n_columns = x.shape[1]
+        out = np.empty((len(anchors), n_columns))
+        done = 0
+        for flat, batch in _samples(x, anchors, self.window, batch_size):
+            centred = flat - self.mean_
+            leftover = centred - (centred @ self.components_) @ self.components_.T
+            out[done:done + len(batch)] = (leftover ** 2).reshape(len(batch), self.window, n_columns).sum(axis=1)
+            done += len(batch)
+        return out
+
     def score_for_each_k(self, x: np.ndarray, anchors: np.ndarray, ks, batch_size: int = 4096) -> dict:
         """Scores for several k (each at most the fitted k_) in one pass.
 

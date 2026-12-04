@@ -65,14 +65,17 @@ class CNNDetector:
         return x_dev[anchors[:, None] + offsets], x_dev[anchors]
 
     @torch.no_grad()
-    def _errors(self, x_dev: torch.Tensor, anchors: np.ndarray, batch_size: int = 8192) -> np.ndarray:
-        """Squared prediction error per anchor, averaged over columns."""
+    def _errors(self, x_dev: torch.Tensor, anchors: np.ndarray, batch_size: int = 8192,
+                per_column: bool = False) -> np.ndarray:
+        """Squared prediction error per anchor, averaged over columns, or one
+        per column with per_column=True: (len(anchors), n_columns)."""
         self.model_.eval()
-        out = np.empty(len(anchors))
+        out = np.empty((len(anchors), x_dev.shape[1]) if per_column else len(anchors))
         a_dev = torch.as_tensor(np.asarray(anchors), device=self.device)
         for start in range(0, len(anchors), batch_size):
             windows, targets = self._gather(x_dev, a_dev[start:start + batch_size])
-            err = ((self.model_(windows) - targets) ** 2).mean(dim=1)
+            err = (self.model_(windows) - targets) ** 2
+            err = err if per_column else err.mean(dim=1)
             out[start:start + len(err)] = err.cpu().numpy()
         return out
 
@@ -139,6 +142,11 @@ class CNNDetector:
         series = np.full(len(x), np.nan)
         series[anchors] = self.score(x, anchors)
         return series
+
+    def sensor_errors(self, x: np.ndarray, anchors: np.ndarray) -> np.ndarray:
+        """(len(anchors), n_columns): each column's squared prediction error;
+        their mean over the columns is score()."""
+        return self._errors(self._to_device(x), anchors, per_column=True)
 
     # ---------------------------------------------------------------- saving
     def save(self, path) -> None:
