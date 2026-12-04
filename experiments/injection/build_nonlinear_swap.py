@@ -38,10 +38,19 @@ Writes (results/ is git-ignored):
   results/injection/nonlinear_swap/acceptance.json  the checks
   results/injection/nonlinear_swap/scores/oracle/   val_scores.npy, test_scores.npy, summary.json
 
+Attacker model: by default N is gradient-boosted trees, the same model class
+as the cross-sensor detector. --attacker mlp builds N with a 64-64 neural
+network instead (a smooth function, where trees are piecewise constant), so
+the injection no longer shares the detector's view of the physics; with
+--targets and the same seed the segments and donor blocks are the same, and
+only the model class changes. Output then goes to nonlinear_swap_mlp/.
+
 Run from the repo root (about 2 minutes to load the data, then about 1):
 
     python experiments/injection/build_nonlinear_swap.py
+    python experiments/injection/build_nonlinear_swap.py --attacker mlp --targets LIT301 LIT101
 """
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -60,7 +69,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "codebase"))
 from swat_cycle_analysis import SWAT_DIR  # noqa: E402
 
-OUT_DIR = REPO_ROOT / "results" / "injection" / "nonlinear_swap"
+INJECTION_DIR = REPO_ROOT / "results" / "injection"
 SEED = 0
 MARGIN = 30 * 60              # rows between any attack row and an eligible row
 LENGTHS = (120, 600, 1800)    # 2, 10 and 30 minutes
@@ -72,16 +81,17 @@ MAX_BLEND = 300               # edge fade: half the segment, at most this many r
 MIN_GAIN, MIN_SHARE, MAX_FLAT, MAX_TARGETS = 0.1, 1.0, 0.5, 3
 
 
-def screen(x, columns, eligible_idx):
-    """The target screen on alternate 75-min blocks of the eligible rows."""
+def screen(x, columns, eligible_idx, attacker, only=None):
+    """The target screen on alternate 75-min blocks of the eligible rows
+    (only the columns in `only`, if given)."""
     in_fit = (eligible_idx // BLOCK_ROWS) % 2 == 0
     fit, held_out = eligible_idx[in_fit], eligible_idx[~in_fit]
     table = []
     for i, c in enumerate(columns):
-        if is_actuator(c):
+        if is_actuator(c) or (only and c not in only):
             continue
         steps = np.diff(x[eligible_idx, i])
-        table.append({"column": c, **screen_target(x, i, fit, held_out),
+        table.append({"column": c, **screen_target(x, i, fit, held_out, nonlinear=attacker),
                       "flat_share": float((steps == 0).mean())})
     table = pd.DataFrame(table).sort_values("gain", ascending=False)
     table["target"] = ((table.gain >= MIN_GAIN) & (table.nonlinear_share >= MIN_SHARE)
@@ -115,6 +125,12 @@ def acceptance(y_orig, y_new, segments, reference, oracle_scores, normal_rows):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--attacker", choices=("gbt", "mlp"), default="gbt", help="model class of N")
+    parser.add_argument("--targets", nargs="+", help="use these targets instead of the screen's choice")
+    args = parser.parse_args()
+    out_dir = INJECTION_DIR / ("nonlinear_swap" if args.attacker == "gbt" else f"nonlinear_swap_{args.attacker}")
+
     print("Loading SWaT and running Step 3 preprocessing...")
     attack_df = load_swat_attack(SWAT_DIR)
     split = prepare_swat(load_swat_normal(SWAT_DIR), attack_df)
@@ -123,10 +139,10 @@ def main():
     eligible = eligible_rows(real_attack, split.test_timestamps, MARGIN)
     print(f"{eligible.sum():,} eligible rows (normal, at least {MARGIN // 60} min from any attack)")
 
-    table = screen(x, split.columns, np.flatnonzero(eligible))
-    print("\nTarget screen (R^2 on held-out eligible blocks):")
+    table = screen(x, split.columns, np.flatnonzero(eligible), args.attacker, args.targets)
+    print(f"\nTarget screen, attacker model {args.attacker} (R^2 on held-out eligible blocks):")
     print(table.to_string(index=False, float_format="%.3f"))
-    targets = table.column[table.target].tolist()
+    targets = args.targets or table.column[table.target].tolist()
     if not targets:
         raise RuntimeError("no sensor passed the target screen")
     print(f"targets: {targets}")
@@ -144,7 +160,7 @@ def main():
     segments, per_target = [], {}
     for t_name in targets:
         t = split.columns.index(t_name)
-        dec = fit_decomposition(x, t, fit_rows, seed=SEED)
+        dec = fit_decomposition(x, t, fit_rows, seed=SEED, nonlinear=args.attacker)
         nl = smoothed_nonlinear_part(dec, x, SMOOTH)
         value_range = (x[fit_rows, t].min(), x[fit_rows, t].max())
         per_target[t_name] = (t, dec, nl, value_range)
@@ -191,27 +207,27 @@ def main():
               f"{sm['step_max_normal']:.4f} [{'ok' if sm['pass'] else 'FAIL'}] | oracle ROC-AUC "
               f"{o['roc_auc']:.3f} [{'ok' if o['pass'] else 'FAIL'}]")
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    np.save(OUT_DIR / "test_x.npy", x_new)
-    np.save(OUT_DIR / "is_injected.npy", is_injected)
-    np.save(OUT_DIR / "real_attack.npy", real_attack)
-    table.to_csv(OUT_DIR / "screen.csv", index=False)
-    (OUT_DIR / "segments.json").write_text(json.dumps(segments, indent=2))
-    (OUT_DIR / "acceptance.json").write_text(json.dumps(checks, indent=2))
-    oracle_dir = OUT_DIR / "scores" / "oracle"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.save(out_dir / "test_x.npy", x_new)
+    np.save(out_dir / "is_injected.npy", is_injected)
+    np.save(out_dir / "real_attack.npy", real_attack)
+    table.to_csv(out_dir / "screen.csv", index=False)
+    (out_dir / "segments.json").write_text(json.dumps(segments, indent=2))
+    (out_dir / "acceptance.json").write_text(json.dumps(checks, indent=2))
+    oracle_dir = out_dir / "scores" / "oracle"
     oracle_dir.mkdir(parents=True, exist_ok=True)
     np.save(oracle_dir / "val_scores.npy", oracle_val)
     np.save(oracle_dir / "test_scores.npy", oracle_test)
     (oracle_dir / "summary.json").write_text(json.dumps({
         "model": "Oracle (attacker's decomposition)", "ranking_only": True, "targets": targets,
         "note": "fit on normal Attack-file rows away from the segments; its threshold means nothing"}, indent=2))
-    (OUT_DIR / "summary.json").write_text(json.dumps({
-        "seed": SEED, "margin_rows": MARGIN, "lengths_s": LENGTHS, "per_length": PER_LENGTH,
+    (out_dir / "summary.json").write_text(json.dumps({
+        "attacker": args.attacker, "seed": SEED, "margin_rows": MARGIN, "lengths_s": LENGTHS, "per_length": PER_LENGTH,
         "spacing_rows": SPACING, "donor_distance_rows": DONOR_DISTANCE, "smooth_rows": SMOOTH,
         "max_blend_rows": MAX_BLEND, "targets": targets, "eligible_rows": int(eligible.sum()),
         "fit_rows": int(len(fit_rows)), "injected_rows": int(is_injected.sum()),
         "all_checks_pass": all(c[k]["pass"] for c in checks.values() for k in c)}, indent=2))
-    print(f"\n{len(segments)} segments, {is_injected.sum():,} injected rows; wrote {OUT_DIR.relative_to(REPO_ROOT)}/")
+    print(f"\n{len(segments)} segments, {is_injected.sum():,} injected rows; wrote {out_dir.relative_to(REPO_ROOT)}/")
 
 
 if __name__ == "__main__":

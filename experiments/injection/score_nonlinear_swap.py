@@ -25,7 +25,8 @@ test_scores.npy, summary.json}; a model whose summary.json exists is skipped.
 
 Run from the repo root after build_nonlinear_swap.py:
 
-    python experiments/injection/score_nonlinear_swap.py                    # pca cnn controls cross_sensor
+    python experiments/injection/score_nonlinear_swap.py                    # pca cnn controls cross_sensor ae mcd
+    python experiments/injection/score_nonlinear_swap.py --swap-dir results/injection/nonlinear_swap_mlp
     python experiments/injection/score_nonlinear_swap.py --parts chronos2
 """
 import argparse
@@ -39,8 +40,10 @@ import numpy as np
 
 from ics_tsfm.data.swat import load_swat_attack, load_swat_normal
 from ics_tsfm.data.swat_preprocess import is_actuator, prepare_swat
+from ics_tsfm.models.autoencoder import AutoencoderDetector
 from ics_tsfm.models.cnn import CNNDetector
 from ics_tsfm.models.cross_sensor import CrossSensorDetector
+from ics_tsfm.models.mcd import MCDDetector
 from ics_tsfm.models.pca import PCADetector
 from ics_tsfm.models.tsfm import ContextMeanForecaster, ForecastDetector, LastValueForecaster
 
@@ -56,8 +59,9 @@ SCORES = SWAP_DIR / "scores"
 SETTINGS = [(128, 32), (64, 16)]
 CONTROLS = {"last_value": ("Last value", LastValueForecaster),
             "context_mean": ("Context mean", ContextMeanForecaster)}
-PARTS = ("pca", "cnn", "controls", "chronos2", "cross_sensor")
+PARTS = ("pca", "cnn", "controls", "chronos2", "cross_sensor", "ae", "mcd")
 CROSS_SENSOR_DIR = RESULTS / "cross_sensor"
+AE_RUNS = {"fung": "AE-Fung", "tsbad": "AE-TSBAD"}    # experiments/baselines/run_swat_ae_mcd.py
 
 
 def save(slug, name, val, test, **info):
@@ -121,6 +125,30 @@ def run_cross_sensor(split, x):
          minutes=(time.perf_counter() - start) / 60)
 
 
+def run_ae(split, x):
+    """The saved autoencoders (run_swat_ae_mcd.py), each seed."""
+    for key, label in AE_RUNS.items():
+        for seed in (0, 1, 2):
+            slug, src = f"ae_{key}_seed{seed}", RESULTS / "ae" / f"{key}_seed{seed}"
+            if done(slug) or not (src / "model.pt").exists():
+                continue
+            start = time.perf_counter()
+            det = AutoencoderDetector.load(src / "model.pt", split.normal.shape[1])
+            save(slug, f"{label} seed {seed}", np.load(src / "val_scores.npy"),
+                 det.score_series(x, split.test_rows([0])), source=src.relative_to(REPO_ROOT).as_posix(),
+                 minutes=(time.perf_counter() - start) / 60)
+
+
+def run_mcd(split, x):
+    """MCD, refit (deterministic with its seed, about 10 seconds)."""
+    if done("mcd"):
+        return
+    start = time.perf_counter()
+    det = MCDDetector().fit(split.normal, split.anchors(0)[0])
+    save("mcd", "MCD", np.load(RESULTS / "mcd" / "val_scores.npy"), det.score_series(x, split.test_rows([0])),
+         source="results/mcd", minutes=(time.perf_counter() - start) / 60)
+
+
 def run_forecaster(split, x, forecaster, label, slug_prefix, plain_dirs, ff_dir):
     """Plain (each mode in plain_dirs) and clamped-fallback (joint) scores of
     one forecaster at every setting. plain_dirs: {mode: folder holding that
@@ -154,10 +182,17 @@ def run_forecaster(split, x, forecaster, label, slug_prefix, plain_dirs, ff_dir)
 
 
 def main():
+    global SWAP_DIR, SCORES
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--parts", nargs="+", choices=PARTS, default=["pca", "cnn", "controls", "cross_sensor"])
+    parser.add_argument("--parts", nargs="+", choices=PARTS,
+                        default=["pca", "cnn", "controls", "cross_sensor", "ae", "mcd"])
+    parser.add_argument("--swap-dir", default=str(SWAP_DIR.relative_to(REPO_ROOT)),
+                        help="the injected file's folder, e.g. results/injection/nonlinear_swap_mlp")
     args = parser.parse_args()
     warnings.simplefilter("ignore")
+    SWAP_DIR = REPO_ROOT / args.swap_dir
+    SCORES = SWAP_DIR / "scores"
+    print(f"Injected file: {SWAP_DIR.relative_to(REPO_ROOT)}")
 
     print("Loading SWaT and running Step 3 preprocessing...")
     split = prepare_swat(load_swat_normal(SWAT_DIR), load_swat_attack(SWAT_DIR))
@@ -182,6 +217,12 @@ def main():
     if "cross_sensor" in args.parts:
         print("\nCross-sensor (fair oracle)")
         run_cross_sensor(split, x)
+    if "ae" in args.parts:
+        print("\nAutoencoders")
+        run_ae(split, x)
+    if "mcd" in args.parts:
+        print("\nMCD")
+        run_mcd(split, x)
     if "chronos2" in args.parts:
         from ics_tsfm.models.tsfm.chronos2 import Chronos2Forecaster
         print("\nChronos-2")

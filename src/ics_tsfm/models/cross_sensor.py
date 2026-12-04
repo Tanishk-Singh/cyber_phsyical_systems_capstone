@@ -33,6 +33,7 @@ from dataclasses import dataclass
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LinearRegression
+from sklearn.neural_network import MLPRegressor
 
 
 @dataclass
@@ -41,7 +42,7 @@ class Decomposition:
     target: int
     drivers: np.ndarray              # column indices of X (every other column)
     linear: LinearRegression
-    nonlinear: HistGradientBoostingRegressor
+    nonlinear: HistGradientBoostingRegressor | MLPRegressor
 
     def parts(self, x: np.ndarray, rows) -> tuple[np.ndarray, np.ndarray]:
         """(L(X), N(X)) at the given rows of x."""
@@ -55,16 +56,28 @@ class Decomposition:
 
 
 def fit_decomposition(x: np.ndarray, target: int, rows: np.ndarray, max_rows: int = 100_000,
-                      seed: int = 0) -> Decomposition:
+                      seed: int = 0, nonlinear: str = "gbt") -> Decomposition:
     """Fit L on all `rows`, then N on L's residual. N uses a random subset of
-    at most `max_rows` rows (the trees gain little from more and fit in
-    seconds); L uses all of them, so N's residual is exactly the one L leaves."""
+    at most `max_rows` rows (it gains little from more); L uses all of them,
+    so N's residual is exactly the one L leaves.
+
+    nonlinear: the model class of N. "gbt" (gradient-boosted trees, the
+    default and the detector's) or "mlp" (a 64-64 ReLU network with early
+    stopping): a smooth function where trees are piecewise constant, used to
+    build an injection whose attacker does not share the detector's model
+    class."""
     drivers = np.array([c for c in range(x.shape[1]) if c != target])
     X, y = x[rows][:, drivers], x[rows, target]
     linear = LinearRegression().fit(X, y)
     pick = np.random.default_rng(seed).permutation(len(rows))[:max_rows]
-    nonlinear = HistGradientBoostingRegressor(random_state=seed).fit(X[pick], (y - linear.predict(X))[pick])
-    return Decomposition(target, drivers, linear, nonlinear)
+    if nonlinear == "gbt":
+        model = HistGradientBoostingRegressor(random_state=seed)
+    elif nonlinear == "mlp":
+        model = MLPRegressor(hidden_layer_sizes=(64, 64), early_stopping=True, max_iter=200, random_state=seed)
+    else:
+        raise ValueError(f"nonlinear must be 'gbt' or 'mlp', got {nonlinear!r}")
+    model.fit(X[pick], (y - linear.predict(X))[pick])
+    return Decomposition(target, drivers, linear, model)
 
 
 class CrossSensorDetector:

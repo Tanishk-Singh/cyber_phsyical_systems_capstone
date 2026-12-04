@@ -84,9 +84,16 @@ def paired_auc(new, old, rows):
 
 
 def main():
+    global SWAP_DIR, SCORES, OUT_DIR, CACHE
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workers", type=int, default=2, help="parallel VUS computations (about 2 GB each)")
+    parser.add_argument("--swap-dir", default=str(SWAP_DIR.relative_to(REPO_ROOT)),
+                        help="the injected file's folder, e.g. results/injection/nonlinear_swap_mlp")
     args = parser.parse_args()
+    SWAP_DIR = REPO_ROOT / args.swap_dir
+    SCORES, OUT_DIR = SWAP_DIR / "scores", SWAP_DIR / "eval"
+    CACHE = OUT_DIR / "cache"
+    print(f"Injected file: {SWAP_DIR.relative_to(REPO_ROOT)}")
 
     is_injected = np.load(SWAP_DIR / "is_injected.npy")
     real_attack = np.load(SWAP_DIR / "real_attack.npy")
