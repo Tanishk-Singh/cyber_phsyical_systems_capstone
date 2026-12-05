@@ -76,11 +76,12 @@ class Files:
     """The three files every model is scored on, and the rows it can score
     in each for a given history."""
 
-    def __init__(self, split):
+    def __init__(self, split, swap_x=SWAP_X, swap_only=False):
         self.split = split
-        self.x = {"normal": split.normal, "attack": split.test, "swap": np.load(SWAP_X)}
-        if self.x["swap"].shape != split.test.shape:
+        swap = np.load(swap_x)
+        if swap.shape != split.test.shape:
             raise ValueError("the swap file does not match the Attack file; rebuild it")
+        self.x = {"swap": swap} if swap_only else {"normal": split.normal, "attack": split.test, "swap": swap}
         self.timestamps = {"normal": split.normal_timestamps, "attack": split.test_timestamps,
                            "swap": split.test_timestamps}
 
@@ -95,14 +96,20 @@ def save(files, slug, name, combine, columns, errors, source, started, **info):
     for file, (rows, e) in errors.items():
         full = np.full((len(files.x[file]), e.shape[1]), np.nan, np.float32)
         full[rows] = e
-        np.save(out / f"{file}.npy", full)
-    (out / "summary.json").write_text(json.dumps({
-        "model": name, "combine": combine, "columns": columns, "source": source,
-        "minutes": (time.perf_counter() - started) / 60, **info}, indent=2))
+        np.save(out / (f"swap_{SWAP_TAG}.npy" if SWAP_TAG else f"{file}.npy"), full)
+    if not SWAP_TAG:     # another swap file adds its errors beside the model's own files
+        (out / "summary.json").write_text(json.dumps({
+            "model": name, "combine": combine, "columns": columns, "source": source,
+            "minutes": (time.perf_counter() - started) / 60, **info}, indent=2))
     print(f"  {name}: done ({(time.perf_counter() - started) / 60:.1f} min)", flush=True)
 
 
+SWAP_TAG = None     # set by --swap-dir: score only that swap file, saved as swap_<tag>.npy
+
+
 def done(slug):
+    if SWAP_TAG:
+        return (OUT_DIR / slug / f"swap_{SWAP_TAG}.npy").exists()
     return (OUT_DIR / slug / "summary.json").exists()
 
 
@@ -189,11 +196,22 @@ def control(cls):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parts", nargs="+", choices=PARTS, default=["pca", "cnn", "cross_sensor", "controls"])
+    parser.add_argument("--swap-dir", help="another swap file's folder (e.g. results/injection/nonlinear_swap_lagged): "
+                                           "score only that file, saved as swap_<folder suffix>.npy beside each "
+                                           "model's existing errors")
     args = parser.parse_args()
     warnings.simplefilter("ignore")
+    global SWAP_TAG
+    swap_x = SWAP_X
+    if args.swap_dir:
+        swap_dir = REPO_ROOT / args.swap_dir
+        swap_x = swap_dir / "test_x.npy"
+        SWAP_TAG = swap_dir.name.removeprefix("nonlinear_swap_") or swap_dir.name
+        print(f"Only the swap file {rel(swap_x)}, saved as swap_{SWAP_TAG}.npy")
 
     print("Loading SWaT and running Step 3 preprocessing...")
-    files = Files(prepare_swat(load_swat_normal(SWAT_DIR), load_swat_attack(SWAT_DIR)))
+    files = Files(prepare_swat(load_swat_normal(SWAT_DIR), load_swat_attack(SWAT_DIR)), swap_x,
+                  swap_only=bool(args.swap_dir))
     tsfm = RESULTS / "tsfm"
     if "pca" in args.parts:
         print("\nPCA")

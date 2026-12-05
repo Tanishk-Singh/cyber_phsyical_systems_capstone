@@ -36,18 +36,46 @@ from sklearn.linear_model import LinearRegression
 from sklearn.neural_network import MLPRegressor
 
 
+def lagged_features(x: np.ndarray, rows, drivers: np.ndarray, lags=(0,), target: int | None = None,
+                    own_lags=()) -> np.ndarray:
+    """The driver columns at each lag, side by side, then the target's own
+    column at each of own_lags: (len(rows), len(lags) x len(drivers) +
+    len(own_lags)). Rows closer to the start of x than a lag reuse row 0."""
+    rows = np.asarray(rows)
+    parts = [x[np.maximum(rows - k, 0)][:, drivers] for k in lags]
+    parts += [x[np.maximum(rows - k, 0), target][:, None] for k in own_lags]
+    return np.hstack(parts)
+
+
 @dataclass
 class Decomposition:
-    """y = L(X) + N(X) + e for one target column, fit on training rows."""
+    """y = L(X) + N(X) + e for one target column, fit on training rows.
+
+    lags: which past rows of the drivers X holds, in rows (seconds). (0,) =
+    the same second only, the detector's view; (0, 10, ..., 50) lets both
+    parts use the drivers' last 50 seconds, the window windowed PCA sees.
+    own_lags: past rows of the target itself (never lag 0, which is the value
+    being judged). A recent own value lets the model copy an attacker's value
+    forward; one from beyond a gap (30-60 s) gives it the mass balance
+    (level now ~ level then + flows since) while a spoof shorter than the gap
+    cannot be copied."""
     target: int
     drivers: np.ndarray              # column indices of X (every other column)
     linear: LinearRegression
-    nonlinear: HistGradientBoostingRegressor | MLPRegressor
+    nonlinear: HistGradientBoostingRegressor | MLPRegressor | None     # None = linear only
+    lags: tuple = (0,)
+    own_lags: tuple = ()
 
-    def parts(self, x: np.ndarray, rows) -> tuple[np.ndarray, np.ndarray]:
-        """(L(X), N(X)) at the given rows of x."""
-        drivers = x[rows][:, self.drivers]
-        return self.linear.predict(drivers), self.nonlinear.predict(drivers)
+    def parts(self, x: np.ndarray, rows, chunk: int = 50_000) -> tuple[np.ndarray, np.ndarray]:
+        """(L(X), N(X)) at the given rows of x, a chunk of rows at a time (with
+        lags the feature matrix of a whole file would not fit in memory)."""
+        rows = np.asarray(rows)
+        lin, nl = np.empty(len(rows)), np.empty(len(rows))
+        for s in range(0, len(rows), chunk):
+            f = lagged_features(x, rows[s:s + chunk], self.drivers, self.lags, self.target, self.own_lags)
+            lin[s:s + chunk] = self.linear.predict(f)
+            nl[s:s + chunk] = self.nonlinear.predict(f) if self.nonlinear is not None else 0.0
+        return lin, nl
 
     def residual(self, x: np.ndarray, rows) -> np.ndarray:
         """e = y - L(X) - N(X)."""
@@ -56,7 +84,7 @@ class Decomposition:
 
 
 def fit_decomposition(x: np.ndarray, target: int, rows: np.ndarray, max_rows: int = 100_000,
-                      seed: int = 0, nonlinear: str = "gbt") -> Decomposition:
+                      seed: int = 0, nonlinear: str = "gbt", lags=(0,), own_lags=()) -> Decomposition:
     """Fit L on all `rows`, then N on L's residual. N uses a random subset of
     at most `max_rows` rows (it gains little from more); L uses all of them,
     so N's residual is exactly the one L leaves.
@@ -65,19 +93,29 @@ def fit_decomposition(x: np.ndarray, target: int, rows: np.ndarray, max_rows: in
     default and the detector's) or "mlp" (a 64-64 ReLU network with early
     stopping): a smooth function where trees are piecewise constant, used to
     build an injection whose attacker does not share the detector's model
-    class."""
+    class. "none" fits the linear part only (N = 0): the ablation that shows
+    what the nonlinear part adds.
+
+    lags: see Decomposition. With lags, N is what no linear combination of the
+    drivers' recent past explains, so a swap of it also keeps every linear
+    relationship a windowed linear model can see."""
     drivers = np.array([c for c in range(x.shape[1]) if c != target])
-    X, y = x[rows][:, drivers], x[rows, target]
+    lags, own_lags = tuple(lags), tuple(own_lags)
+    if 0 in own_lags:
+        raise ValueError("own_lags may not contain 0: that is the value being predicted")
+    X, y = lagged_features(x, rows, drivers, lags, target, own_lags), x[rows, target]
     linear = LinearRegression().fit(X, y)
     pick = np.random.default_rng(seed).permutation(len(rows))[:max_rows]
+    if nonlinear == "none":
+        return Decomposition(target, drivers, linear, None, lags, own_lags)
     if nonlinear == "gbt":
         model = HistGradientBoostingRegressor(random_state=seed)
     elif nonlinear == "mlp":
         model = MLPRegressor(hidden_layer_sizes=(64, 64), early_stopping=True, max_iter=200, random_state=seed)
     else:
-        raise ValueError(f"nonlinear must be 'gbt' or 'mlp', got {nonlinear!r}")
+        raise ValueError(f"nonlinear must be 'gbt', 'mlp' or 'none', got {nonlinear!r}")
     model.fit(X[pick], (y - linear.predict(X))[pick])
-    return Decomposition(target, drivers, linear, model)
+    return Decomposition(target, drivers, linear, model, lags, own_lags)
 
 
 class CrossSensorDetector:
@@ -87,19 +125,27 @@ class CrossSensorDetector:
         scores = det.score_series(split.test, rows)
 
     targets: the column indices to predict (on SWaT, the 17 continuous
-    sensors; on/off actuators are drivers only). history = 0: point-wise,
-    like plain PCA.
+    sensors; on/off actuators are drivers only). With the defaults it is
+    point-wise like plain PCA (history 0); lags and own_lags (see
+    Decomposition) give it a window of history, and `history` is then the
+    longest lag, the rows needed before a row can be scored.
     """
-    history = 0
 
-    def __init__(self, targets, seed: int = 0):
+    def __init__(self, targets, seed: int = 0, lags=(0,), own_lags=(), nonlinear: str = "gbt"):
         self.targets = list(targets)
         self.seed = seed
+        self.lags, self.own_lags = tuple(lags), tuple(own_lags)
+        self.nonlinear = nonlinear
+
+    @property
+    def history(self) -> int:
+        return max(self.lags + self.own_lags)
 
     def fit(self, x: np.ndarray, train: np.ndarray, val: np.ndarray) -> "CrossSensorDetector":
         """One decomposition per target on the training rows; each target's
         error spread on the validation rows standardises its score."""
-        self.models_ = [fit_decomposition(x, t, train, seed=self.seed) for t in self.targets]
+        self.models_ = [fit_decomposition(x, t, train, seed=self.seed, lags=self.lags, own_lags=self.own_lags,
+                                          nonlinear=self.nonlinear) for t in self.targets]
         self.spread_ = np.array([m.residual(x, val).std() for m in self.models_])
         return self
 

@@ -45,10 +45,19 @@ the injection no longer shares the detector's view of the physics; with
 --targets and the same seed the segments and donor blocks are the same, and
 only the model class changes. Output then goes to nonlinear_swap_mlp/.
 
+Driver lags: by default both parts see the other sensors at the same second
+only, so the swap keeps every same-second linear relationship. A tank level is
+the running total of its flows, though, and a windowed linear model judged
+sensor by sensor saw the original swap through that mass balance (2026-12-04).
+--lags 0 10 20 30 40 50 lets both parts use the other sensors' last 50 seconds
+(windowed PCA's window), so the swap also keeps every linear relationship
+across time that windowed PCA can see. Output then goes to nonlinear_swap_lagged/.
+
 Run from the repo root (about 2 minutes to load the data, then about 1):
 
     python experiments/injection/build_nonlinear_swap.py
     python experiments/injection/build_nonlinear_swap.py --attacker mlp --targets LIT301 LIT101
+    python experiments/injection/build_nonlinear_swap.py --lags 0 10 20 30 40 50 --targets LIT301 LIT101
 """
 import argparse
 import json
@@ -81,7 +90,7 @@ MAX_BLEND = 300               # edge fade: half the segment, at most this many r
 MIN_GAIN, MIN_SHARE, MAX_FLAT, MAX_TARGETS = 0.1, 1.0, 0.5, 3
 
 
-def screen(x, columns, eligible_idx, attacker, only=None):
+def screen(x, columns, eligible_idx, attacker, only=None, lags=(0,)):
     """The target screen on alternate 75-min blocks of the eligible rows
     (only the columns in `only`, if given)."""
     in_fit = (eligible_idx // BLOCK_ROWS) % 2 == 0
@@ -91,7 +100,7 @@ def screen(x, columns, eligible_idx, attacker, only=None):
         if is_actuator(c) or (only and c not in only):
             continue
         steps = np.diff(x[eligible_idx, i])
-        table.append({"column": c, **screen_target(x, i, fit, held_out, nonlinear=attacker),
+        table.append({"column": c, **screen_target(x, i, fit, held_out, nonlinear=attacker, lags=lags),
                       "flat_share": float((steps == 0).mean())})
     table = pd.DataFrame(table).sort_values("gain", ascending=False)
     table["target"] = ((table.gain >= MIN_GAIN) & (table.nonlinear_share >= MIN_SHARE)
@@ -128,8 +137,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--attacker", choices=("gbt", "mlp"), default="gbt", help="model class of N")
     parser.add_argument("--targets", nargs="+", help="use these targets instead of the screen's choice")
+    parser.add_argument("--lags", nargs="+", type=int, default=[0],
+                        help="driver lags in rows (seconds) for both parts, e.g. 0 10 20 30 40 50")
     args = parser.parse_args()
-    out_dir = INJECTION_DIR / ("nonlinear_swap" if args.attacker == "gbt" else f"nonlinear_swap_{args.attacker}")
+    lags = tuple(args.lags)
+    out_dir = INJECTION_DIR / ("nonlinear_swap" + ("" if args.attacker == "gbt" else f"_{args.attacker}")
+                                + ("" if lags == (0,) else "_lagged"))
 
     print("Loading SWaT and running Step 3 preprocessing...")
     attack_df = load_swat_attack(SWAT_DIR)
@@ -139,7 +152,7 @@ def main():
     eligible = eligible_rows(real_attack, split.test_timestamps, MARGIN)
     print(f"{eligible.sum():,} eligible rows (normal, at least {MARGIN // 60} min from any attack)")
 
-    table = screen(x, split.columns, np.flatnonzero(eligible), args.attacker, args.targets)
+    table = screen(x, split.columns, np.flatnonzero(eligible), args.attacker, args.targets, lags)
     print(f"\nTarget screen, attacker model {args.attacker} (R^2 on held-out eligible blocks):")
     print(table.to_string(index=False, float_format="%.3f"))
     targets = args.targets or table.column[table.target].tolist()
@@ -160,7 +173,7 @@ def main():
     segments, per_target = [], {}
     for t_name in targets:
         t = split.columns.index(t_name)
-        dec = fit_decomposition(x, t, fit_rows, seed=SEED, nonlinear=args.attacker)
+        dec = fit_decomposition(x, t, fit_rows, seed=SEED, nonlinear=args.attacker, lags=lags)
         nl = smoothed_nonlinear_part(dec, x, SMOOTH)
         value_range = (x[fit_rows, t].min(), x[fit_rows, t].max())
         per_target[t_name] = (t, dec, nl, value_range)
@@ -222,7 +235,7 @@ def main():
         "model": "Oracle (attacker's decomposition)", "ranking_only": True, "targets": targets,
         "note": "fit on normal Attack-file rows away from the segments; its threshold means nothing"}, indent=2))
     (out_dir / "summary.json").write_text(json.dumps({
-        "attacker": args.attacker, "seed": SEED, "margin_rows": MARGIN, "lengths_s": LENGTHS, "per_length": PER_LENGTH,
+        "attacker": args.attacker, "lags": list(lags), "seed": SEED, "margin_rows": MARGIN, "lengths_s": LENGTHS, "per_length": PER_LENGTH,
         "spacing_rows": SPACING, "donor_distance_rows": DONOR_DISTANCE, "smooth_rows": SMOOTH,
         "max_blend_rows": MAX_BLEND, "targets": targets, "eligible_rows": int(eligible.sum()),
         "fit_rows": int(len(fit_rows)), "injected_rows": int(is_injected.sum()),
