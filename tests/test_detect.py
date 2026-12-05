@@ -3,7 +3,7 @@ including the worked examples from the docstrings)."""
 import numpy as np
 import pytest
 
-from ics_tsfm.detect.rule import alarms, events, run_lengths, zero_alarm_threshold
+from ics_tsfm.detect.rule import alarms, alarms_with_hold, events, mute_after_alarm, run_lengths, zero_alarm_threshold
 from ics_tsfm.metrics.alarms import score_alarms
 
 
@@ -96,3 +96,58 @@ def test_unscored_rows_are_ignored():
     r = score_alarms(alarm, y, scored, [(1, 3, 1)])
     assert r["false_alarm_events"] == 0                  # row 0 is not scored; row 3 extends the true run
     assert r["point_precision"] == pytest.approx(2 / 3)
+
+
+# --- hysteresis (alarms_with_hold) --------------------------------------------------
+
+
+def test_hold_worked_example_from_the_docstring():
+    above = np.array([1, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0], float)      # tau = 0.5
+    assert alarms_with_hold(above, 0.5, w=2, hold=3).astype(int).tolist() == [0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]
+
+
+def test_hold_zero_is_the_plain_rule():
+    rng = np.random.default_rng(0)
+    scores = rng.random(2000)
+    scores[rng.random(2000) < 0.05] = np.nan
+    assert np.array_equal(alarms_with_hold(scores, 0.7, w=3, hold=0), alarms(scores, 0.7, w=3))
+
+
+def test_bouncing_recovery_is_one_event_and_a_long_quiet_ends_it():
+    # an attack (20 rows high), a bouncy recovery (short bursts above tau), then quiet, then a new burst
+    scores = np.r_[np.zeros(10), np.ones(20), np.tile(np.r_[np.zeros(5), np.ones(12)], 4), np.zeros(60),
+                   np.ones(15), np.zeros(10)]
+    plain, held = alarms(scores, 0.5, w=10), alarms_with_hold(scores, 0.5, w=10, hold=30)
+    assert len(events(plain)) == 6                 # attack + 4 recovery bursts + the late burst
+    assert len(events(held)) == 2                  # attack and its recovery merged; the late burst after 60 quiet rows
+    assert held[plain].all()                       # holding only ever adds alarm rows
+
+
+def test_nan_rows_count_as_quiet_for_the_hold():
+    scores = np.r_[np.ones(10), np.full(5, np.nan), np.ones(10)]
+    assert len(events(alarms_with_hold(scores, 0.5, w=10, hold=5))) == 2
+    assert len(events(alarms_with_hold(scores, 0.5, w=10, hold=6))) == 1
+
+
+# --- refractory muting (mute_after_alarm) ---------------------------------------------
+
+
+def test_mute_worked_example_from_the_docstring():
+    alarm = np.array([1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0], bool)
+    assert mute_after_alarm(alarm, 4).astype(int).tolist() == [1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0]
+
+
+def test_mute_zero_changes_nothing_and_muting_only_removes_alarm_rows():
+    rng = np.random.default_rng(0)
+    alarm = rng.random(3000) < 0.1
+    assert np.array_equal(mute_after_alarm(alarm, 0), alarm)
+    muted = mute_after_alarm(alarm, 50)
+    assert not (muted & ~alarm).any()
+    starts = events(muted)[:, 0]
+    assert np.all(np.diff(starts) >= 50)            # reported alarms start at least `mute` rows apart
+
+
+def test_a_run_outlasting_the_muted_stretch_reports_from_its_end():
+    alarm = np.r_[np.ones(3), np.zeros(2), np.ones(10)].astype(bool)     # runs at 0-2 and 5-14
+    out = mute_after_alarm(alarm, 8)
+    assert out.astype(int).tolist() == [1, 1, 1, 0, 0, 0, 0, 0] + [1] * 7

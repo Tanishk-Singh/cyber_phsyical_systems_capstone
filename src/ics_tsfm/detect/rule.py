@@ -52,6 +52,75 @@ def alarms(scores: np.ndarray, tau: float, w: int = DEFAULT_PERSISTENCE) -> np.n
     return run_lengths(suspicious) >= w
 
 
+def alarms_with_hold(scores: np.ndarray, tau: float, w: int = DEFAULT_PERSISTENCE, hold: int = 0) -> np.ndarray:
+    """alarms() with hysteresis: an alarm starts as in alarms() (w scored rows
+    above tau) and then stays on until `hold` rows in a row are NOT above tau.
+    hold = 0 gives alarms().
+
+    Why: after an attack the plant takes a while to settle, and its readings
+    bounce above and below normal. alarms() turns every bounce that lasts w
+    rows into a new alarm event; here they continue the alarm the attack
+    raised, so an operator sees one incident, not a flood (the 'alarm flood
+    after a trip' of alarm-management practice, ISA-18.2). A NaN row counts as
+    not above tau. Uses no labels: the alarm's own history decides.
+
+    Worked example, w = 2, hold = 3 (S = above tau):
+        row          0  1  2  3  4  5  6  7  8  9  10
+        above        S  S  .  S  .  .  S  .  .  .  .
+        alarms()     .  A  .  .  .  .  .  .  .  .  .
+        with hold    .  A  A  A  A  A  A  A  A  .  .
+    The alarm starts at row 1; the quiet stretches 2 and 4-5 are shorter than
+    3 rows, so it stays on; rows 7-9 are 3 quiet rows, so it ends at row 9.
+
+    Vectorised: the alarm is on at row t exactly when the latest row that
+    started or continued an alarm (an alarms() row) is later than the latest
+    row that completed `hold` quiet rows.
+    """
+    base = alarms(scores, tau, w)
+    if hold <= 0:
+        return base
+    quiet = run_lengths(~(np.nan_to_num(np.asarray(scores, float), nan=-np.inf) > tau))
+    idx = np.arange(len(base))
+    last_alarm = np.maximum.accumulate(np.where(base, idx, -1))
+    last_settled = np.maximum.accumulate(np.where(quiet >= hold, idx, -1))
+    return last_alarm > last_settled
+
+
+def mute_after_alarm(alarm: np.ndarray, mute: int) -> np.ndarray:
+    """Suppress new alarms for `mute` rows after each reported alarm starts.
+
+    An operator who gets an alarm is already handling an incident; alarms that
+    start within the next `mute` rows are not reported (a refractory period).
+    The reported alarm's own rows stay on however long it lasts. A run that
+    starts inside a muted stretch and outlasts it is reported from the end of
+    the stretch, as a new incident. Uses no labels. Unlike alarms_with_hold,
+    the muted stretch has a fixed length from the alarm's start, so alarms
+    cannot chain into runs of days. mute = 0 changes nothing.
+
+    Worked example, mute = 4:
+        row        0  1  2  3  4  5  6  7  8  9  10 11
+        alarm      A  .  A  .  .  A  A  .  .  A  .  .
+        reported   A  .  .  .  .  A  A  .  .  A  .  .
+    Row 0 reports; the alarm at row 2 starts within 4 rows of row 0, muted;
+    the run at 5-6 starts after row 0 + 4 = row 4, reported (its own rows stay
+    on); the alarm at row 9 starts at 5 + 4 = row 9, the end of that muted
+    stretch, so it reports too.
+    """
+    out = np.asarray(alarm, bool).copy()
+    if mute <= 0:
+        return out
+    muted_until = -1
+    for start, end in events(out):
+        if start < muted_until:
+            if end <= muted_until:
+                out[start:end] = False
+                continue
+            out[start:muted_until] = False
+            start = muted_until
+        muted_until = start + mute
+    return out
+
+
 def zero_alarm_threshold(val_scores: np.ndarray, w: int = DEFAULT_PERSISTENCE) -> float:
     """The lowest tau that raises no alarm on the validation scores.
 
