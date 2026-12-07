@@ -9,10 +9,17 @@ leaves the canvas or overlaps other text.
 
     a1  COPY     Chronos-2 vs no-skill forecasters, with and without fallback
     a2  COPY     scores through attack 28 (the copy failure)
-    b1  HIDE     what a nonlinear swap looks like
+    b1  HIDE     what a nonlinear swap looks like, and our detector catching it
     b2  HIDE     the blind spot: paired AUC on the swap
-    c1  PREDICT  every detector on the 32 real attacks
-    c2  PREDICT  false alarms: drift recentring and post-attack recovery
+    c1  PREDICT  attacks caught vs false alarms, thresholds from normal data only
+    c2  PREDICT  the window ablation: one linear model, four views of the data
+
+"Our detector" is the linear cross-sensor detector with a gapped history
+window (W2, linear only): each sensor predicted from the other sensors' last
+50 s and its own value 30-60 s ago. Its scores are rebuilt from the saved
+per-sensor errors exactly as experiments/baselines/confirm_w2.py builds them
+(and checked against its thresholds); c1, c2 and the swap counts read that
+script's tables, where every model is scored on the same rows.
 
 Colours, one accent per poster column, checked as a set for colour-blind
 safety on white with the dataviz palette validator (all pairs pass; worst
@@ -38,6 +45,8 @@ import argparse
 import itertools
 import json
 import os
+import re
+import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -46,18 +55,23 @@ import pandas as pd
 from matplotlib import font_manager
 from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch, PathPatch
+from matplotlib.patches import Patch, PathPatch, Rectangle
 from matplotlib.path import Path as MplPath
 from matplotlib.text import Text
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 from matplotlib.transforms import blended_transform_factory
 
+from ics_tsfm.data.split import assign_blocks
 from ics_tsfm.data.swat import load_swat_attack
 from ics_tsfm.data.swat_corrections import CORRECTED_ATTACK_RANGES, N_ATTACK_ROWS
-from ics_tsfm.data.swat_preprocess import model_columns
+from ics_tsfm.data.swat_preprocess import BLOCK_ROWS, VAL_SHARE, model_columns
+from ics_tsfm.detect.rule import DEFAULT_PERSISTENCE, alarms, zero_alarm_threshold
 from ics_tsfm.metrics.threshold_free import vus
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "experiments" / "baselines"))
+from accumulate_evidence import SPLIT_SEED, scores_for  # noqa: E402  (the scoring confirm_w2.py uses)
+
 RESULTS = REPO_ROOT / "results"
 OUT_DIR = RESULTS / "poster"
 CACHE = OUT_DIR / "cache"
@@ -67,6 +81,10 @@ SWAP_DIR = RESULTS / "injection" / "nonlinear_swap"
 EVAL_GROUP = "history 200"   # B6 row group shared by every model in the real-attack figures
 BASELINE_SCORES = ("pca/plain", "pca/windowed_w50", "cnn/seed0", "cnn/seed1", "cnn/seed2")
 SWAP_TARGETS = ("LIT301", "LIT101")
+CONFIRM = RESULTS / "baselines_compare"
+OURS_ERRORS = RESULTS / "drift" / "sensor_errors" / "cross_sensor_w2lin"
+OURS = "Cross-sensor W2, linear only"   # our detector's name in confirm_w2.csv
+BUDGET = "2/day"                        # the label-free false-alarm budget of the headline
 
 # --------------------------------------------------------------------------
 # Poster style: white surface, one accent per poster column, recessive chrome
@@ -81,6 +99,7 @@ LIGHT = "#f0efec"     # background bands (attack periods)
 BLUE = "#2a78d6"      # COPY: foundation models
 ORANGE = "#eb6834"    # HIDE: the nonlinear swap
 TEAL = "#1baf7a"      # PREDICT: the cross-sensor detector
+TEAL_SOFT = "#8fd7bc"  # its earlier same-second version and its tree variants: drawn as hollow teal rings
 GREY = "#a8a69e"      # classical baselines and no-skill controls: context, not the story
 DASHED = (0, (5, 4))  # no-skill reference lines
 DOTTED = (0, (1, 2.5))
@@ -253,7 +272,7 @@ def finish(fig, name, records):
 # --------------------------------------------------------------------------
 # Row charts (a1, b2, c1): one row per detector, families apart
 # --------------------------------------------------------------------------
-def rows_layout(groups, xlabel, xlim=(0, 1), xticks=None, titles=None, sort=True):
+def rows_layout(groups, xlabel, xlim=(0, 1), xticks=None, titles=None, sort=True, group_gap=0.45):
     """groups: lists of (label, colour, values), one list per family, separated
     by a gap or, with `titles`, a heading. The axes start right after the
     widest label. Returns fig, ax, rows (top to bottom) and their y positions."""
@@ -269,7 +288,7 @@ def rows_layout(groups, xlabel, xlim=(0, 1), xticks=None, titles=None, sort=True
             rows.append(row)
             ys.append(y)
             y += 1
-        y += 0.45
+        y += group_gap
     ys = np.array(ys)
     y_top = (heads[0][0] if heads else ys[0]) - 0.6
     width, pitch, top, bottom, right = 10.5, 0.47, 1.05, 0.95, 0.3
@@ -393,6 +412,34 @@ def tank_levels():
     return dict(np.load(cache))
 
 
+def confirm_rows(rule, variant="A0 shared", part="full"):
+    """confirm_w2.csv for one threshold rule, variant and part, one row per model.
+    A0 shared is each model's standard score; every model is scored on the same rows."""
+    t = pd.read_csv(CONFIRM / "confirm_w2.csv")
+    t = t[(t["rule"] == rule) & (t["variant"] == variant) & (t["part"] == part)].set_index("model")
+    if t.empty or t.index.duplicated().any():
+        raise SystemExit(f"confirm_w2.csv: expected one row per model for {rule} / {variant} / {part}")
+    return t
+
+
+def our_scores(per_sensor, files=("normal", "attack")):
+    """Our detector's score on each file, its validation scores and its
+    zero-alarm threshold, rebuilt from the saved per-sensor errors as
+    confirm_w2.py does (no drift step). Stops unless the threshold matches the
+    one confirm_w2.py recorded."""
+    combine = json.loads((OURS_ERRORS / "summary.json").read_text())["combine"]
+    raw = {f: np.load(OURS_ERRORS / f"{f}.npy").astype(np.float64) for f in files}
+    is_val = assign_blocks(len(raw["normal"]), BLOCK_ROWS, VAL_SHARE, SPLIT_SEED)
+    scores = scores_for(raw, combine, 1, per_sensor, is_val)
+    tau = zero_alarm_threshold(np.where(is_val, scores["normal"], np.nan), w=1)
+    variant = "A0 per-sensor" if per_sensor else "A0 shared"
+    expected = confirm_rows("zero (B6)", variant).loc[OURS, "tau"]
+    if not np.isclose(tau, expected, rtol=1e-9, atol=0):
+        raise SystemExit(f"our {variant} threshold {tau} does not match confirm_w2.csv ({expected})")
+    print(f"  check: rebuilt {variant} threshold {tau:.6g} matches confirm_w2.csv")
+    return scores, scores["normal"][is_val], tau
+
+
 # --------------------------------------------------------------------------
 # a1 (COPY): forecasting skill adds nothing
 # --------------------------------------------------------------------------
@@ -426,7 +473,7 @@ def fig_a2_copy_failure():
     pad = 3600
     rows = np.arange(start - pad, end + pad)
     hours = (rows - start) / 3600
-    detectors = [("Cross-sensor (ours)", TEAL, RESULTS / "cross_sensor"),
+    detectors = [("Cross-sensor (ours)", TEAL, None),   # None: our detector, rebuilt from its per-sensor errors
                  ("Chronos-2, zero-shot", BLUE, RESULTS / "tsfm" / "chronos2" / "joint_I128_H1_float32")]
     fig, ax = new_figure(10.5, 5.4, left=1.45, right=0.3, bottom=0.95, top=1.05)
     ax.set_yscale("log")
@@ -434,9 +481,13 @@ def fig_a2_copy_failure():
     ax.set_xlim(hours[0], hours[-1])
     out, thresholds = [], []
     for label, color, folder in detectors:
-        val, test = np.load(folder / "val_scores.npy"), np.load(folder / "test_scores.npy")
+        if folder is None:
+            scores, val, tau = our_scores(per_sensor=False)   # tau: highest validation score, as below
+            test, folder = scores["attack"], OURS_ERRORS
+        else:
+            val, test = np.load(folder / "val_scores.npy"), np.load(folder / "test_scores.npy")
+            tau = np.nanmax(val)                        # alarm threshold (B6 rule: highest validation score)
         normal = np.nanmedian(val)                      # typical score on normal validation rows
-        tau = np.nanmax(val)                            # alarm threshold (B6 rule: highest validation score)
         ratio = test / normal
         smooth = pd.Series(ratio[rows]).rolling(60, center=True, min_periods=30).median()
         ax.plot(hours, smooth, color=color, lw=2, solid_joinstyle="round", zorder=3)
@@ -449,6 +500,12 @@ def fig_a2_copy_failure():
     cross, chronos = out
     mid = (end - start) / 3600 / 2
     ax.axvspan(0, (end - start) / 3600, color=LIGHT, lw=0, zorder=0)
+    for a, b, number in CORRECTED_ATTACK_RANGES:       # other attacks inside the window (attack 27 ends 19 min before)
+        if number != 28 and a < rows[-1] and b > rows[0]:
+            lo, hi = (max(a, rows[0]) - start) / 3600, (min(b, rows[-1]) - start) / 3600
+            ax.axvspan(lo, hi, color=LIGHT, lw=0, zorder=0)
+            ax.text((lo + hi) / 2, 1.015, str(number), transform=ax.get_xaxis_transform(), ha="center",
+                    va="bottom", fontsize=FS_NOTE, color=INK2)
     ax.axhspan(min(thresholds), max(thresholds), color=AXIS, lw=0, zorder=1)
     on_band = {**LABEL_BOX, "facecolor": LIGHT}                 # notes sit inside the shaded attack
     ax.text(0, 1.015, f"Attack 28: pump P-302 shut off for {(end - start) / 3600:.1f} h",
@@ -501,29 +558,73 @@ def fig_b1_swap_example(target="LIT301", length_s=1800):
     if not np.allclose(swapped[rows[~inside]], raw[rows[~inside]], atol=1e-6):
         raise SystemExit("b1: the swapped series differs from the real one outside the segment")
     minutes = (rows - seg["start"]) / 60
-    fig, ax = new_figure(10.5, 4.6, left=1.45, right=0.3, bottom=0.95, top=1.05)
-    ax.axvspan(0, length_s / 60, color=ORANGE, alpha=0.08, lw=0, zorder=0)
+
+    # our detector with per-sensor thresholds (the setting that catches 29 of 30 swaps): its score on the
+    # swapped file and on the same rows of the untouched file, as the lowest score of the last w seconds,
+    # so the line crosses the threshold exactly where the alarm rule fires
+    scores, _, tau = our_scores(per_sensor=True, files=("normal", "attack", "swap"))
+    lowest = {f: pd.Series(scores[f]).rolling(DEFAULT_PERSISTENCE).min().to_numpy() for f in ("swap", "attack")}
+    alarm = {f: alarms(scores[f], tau, DEFAULT_PERSISTENCE) for f in ("swap", "attack")}
+    for f in lowest:
+        if not np.array_equal(alarm[f][rows], lowest[f][rows] > tau):
+            raise SystemExit(f"b1: the plotted {f} score does not cross the threshold where the alarm fires")
+    in_seg = slice(seg["start"], seg["end"])
+    if not alarm["swap"][in_seg].any() or alarm["attack"][in_seg].any():
+        raise SystemExit("b1: this segment is not a real detection (alarm on the swap and none without it)")
+    first_alarm_s = int(np.argmax(alarm["swap"][in_seg]))
+
+    fig = plt.figure(figsize=(10.5, 6.2))
+    ax = fig.add_axes((0, 0, 1, 1))
+    ax2 = fig.add_axes((0, 0, 1, 1), sharex=ax)
+    place_axes(fig, ax, left=1.45, right=0.3, bottom=0.95 + 1.5 + 0.7, top=1.05)
+    place_axes(fig, ax2, left=1.45, right=0.3, bottom=0.95, top=1.05 + 2.0 + 0.7)
+    for a in (ax, ax2):
+        a.axvspan(0, length_s / 60, color=ORANGE, alpha=0.08, lw=0, zorder=0)
+        a.tick_params(labelsize=FS_TICK, pad=8)
+        a.yaxis.grid(True, color=GRID, lw=1.0)
+        a.set_axisbelow(True)
+        a.spines["bottom"].set_visible(False)
     ax.plot(minutes, raw[rows], color=INK2, lw=2, zorder=2)
     ax.plot(minutes[inside], swapped[rows][inside], color=ORANGE, lw=2.6, zorder=3)
     ax.set_xlim(minutes[0], minutes[-1])
     ax.text(0, 1.015, f"{length_s // 60}-minute swap", transform=ax.get_xaxis_transform(), ha="left", va="bottom",
             fontsize=FS_NOTE, color=INK2)
     ax.set_xticks(np.arange(-40, minutes[-1] + 1, 20))
-    ax.tick_params(labelsize=FS_TICK, pad=8)
-    ax.yaxis.grid(True, color=GRID, lw=1.0)
-    ax.set_axisbelow(True)
-    ax.spines["bottom"].set_visible(False)
-    ax.set_xlabel("Minutes from the start of the swap", fontsize=FS_NOTE, labelpad=12)
+    ax.set_yticks([800, 900, 1000])
+    ax.tick_params(labelbottom=False)
     ax.set_ylabel(f"Tank {target[3:]} level (mm)", fontsize=FS_NOTE, labelpad=12)
+
+    ax2.plot(minutes, lowest["attack"][rows] / tau, color=GREY, lw=2, zorder=2)
+    ax2.plot(minutes, lowest["swap"][rows] / tau, color=TEAL, lw=2.2, zorder=3)
+    ax2.axhline(1, color=INK2, lw=1.6, ls=DASHED, zorder=1.5)
+    ax2.set_ylim(0, 3.2)
+    ax2.set_yticks([0, 1, 2, 3])
+    ax2.text(0, 1.015, "Our detector (per-sensor thresholds): alarm after 10 s above 1",
+             transform=ax2.transAxes, ha="left", va="bottom", fontsize=FS_NOTE, color=INK2)
+    t_alarm = first_alarm_s / 60
+    ax2.plot(t_alarm, lowest["swap"][seg["start"] + first_alarm_s] / tau, "o", ms=11, mfc=TEAL, mec=SURFACE,
+             mew=2, zorder=4)
+    ax2.text(-1.5, 1.75, f"Alarm {first_alarm_s} s\ninto the swap", ha="right", va="center", fontsize=FS_NOTE,
+             color=INK, linespacing=1.2, bbox=LABEL_BOX, zorder=4)
+    ax2.set_xlabel("Minutes from the start of the swap", fontsize=FS_NOTE, labelpad=12)
+    ax2.set_ylabel("Score ÷\nthreshold", fontsize=FS_NOTE, labelpad=12, linespacing=1.1)
     add_legend(fig, [Line2D([], [], color=INK2, lw=3, label="Real reading"),
-                     Line2D([], [], color=ORANGE, lw=3, label="After the swap")])
+                     Line2D([], [], color=ORANGE, lw=3, label="After the swap"),
+                     Line2D([], [], color=TEAL, lw=3, label="Score with the swap"),
+                     Line2D([], [], color=GREY, lw=3, label="Without the swap")])
     d = swapped[seg["start"]:seg["end"]] - raw[seg["start"]:seg["end"]]
     print(f"  {len(candidates)} {target} segments of {length_s // 60} min; mean |change| per segment (mm): "
           + ", ".join(f"{c:.1f}" for c in sorted(change)))
+    print(f"  our detector: alarm {first_alarm_s} s into the segment; peak score / threshold "
+          f"{np.nanmax(lowest['swap'][in_seg]) / tau:.2f} with the swap, {np.nanmax(lowest['attack'][in_seg]) / tau:.2f} without")
     finish(fig, "b1_swap_example", [{**seg, "scale_mm_per_unit": slope, "offset_mm": intercept,
                                      "scale_fit_max_error_mm": fit_error, "mean_abs_change_mm": np.abs(d).mean(),
                                      "max_abs_change_mm": np.abs(d).max(),
-                                     "rule": "median mean |change| among this target's segments of this length"}])
+                                     "rule": "median mean |change| among this target's segments of this length",
+                                     "ours_threshold_per_sensor": tau, "ours_first_alarm_s": first_alarm_s,
+                                     "ours_peak_over_threshold_swap": np.nanmax(lowest["swap"][in_seg]) / tau,
+                                     "ours_peak_over_threshold_without": np.nanmax(lowest["attack"][in_seg]) / tau,
+                                     "ours_source": str(OURS_ERRORS.relative_to(REPO_ROOT))}])
 
 
 # --------------------------------------------------------------------------
@@ -538,145 +639,313 @@ def fig_b2_blind_spot():
     gap = (paired[shared] - base[shared]).abs().max()
     if len(shared) < 5 or not gap < 1e-12:
         raise SystemExit(f"b2: the swap tables disagree on {list(shared)} (largest gap {gap})")
-    drift = pd.read_csv(RESULTS / "drift" / "recentring" / "headline.csv")
-    drift = drift[drift.model == "Cross-sensor (fair oracle)"].set_index("variant")
-    if abs(drift.loc["A0", "swap paired AUC all"] - paired["Cross-sensor (fair oracle)"]) > 1e-6:
-        raise SystemExit("b2: the drift ablation's plain cross-sensor run does not match the swap evaluation")
-    recentred = pd.Series({"Cross-sensor A2 w60m lag30m": drift.loc["A2 w60m lag30m", "swap paired AUC all"]},
-                          name="drift/recentring/headline.csv")
-    print(f"  check: the {len(shared)} models in both swap tables agree to {gap:.0e}; "
-          "the drift ablation's plain cross-sensor run matches the swap evaluation")
+    # our detector's paired AUC (standard score) and the per-sensor catch counts come from confirm_w2.csv;
+    # its same-second cross-sensor row must equal the swap evaluation's, so the two tables measure alike
+    standard = confirm_rows("zero (B6)")["swap_paired_auc"].rename("baselines_compare/confirm_w2.csv")
+    per_sensor = confirm_rows("zero (B6)", "A0 per-sensor")
+    same_second = abs(standard["Cross-sensor W0 (same second)"] - paired["Cross-sensor (fair oracle)"])
+    if not same_second < 1e-6:                                 # float rounding only
+        raise SystemExit(f"b2: confirm_w2.csv and the swap evaluation disagree on the same-second detector "
+                         f"({same_second})")
+    print(f"  check: the {len(shared)} models in both swap tables agree to {gap:.0e}; confirm_w2.csv's "
+          f"same-second cross-sensor matches the swap evaluation to {same_second:.0e}")
     oracle = ev.loc["Oracle (attacker's decomposition)", "ROC-AUC"]
     groups = [
-        [("Cross-sensor + recentring", TEAL, recentred),
-         ("Cross-sensor (ours)", TEAL, pick(paired, r"Cross-sensor \(fair oracle\)", 1))],
+        [("Cross-sensor, gapped window (ours)", TEAL, pick(standard, re.escape(OURS), 1)),
+         ("Cross-sensor, same second", TEAL_SOFT, pick(paired, r"Cross-sensor \(fair oracle\)", 1))],
         [("Windowed PCA", GREY, pick(paired, r"Windowed PCA \(w=50\)", 1)),
          ("PCA", GREY, pick(paired, r"Plain PCA", 1)),
          ("1D-CNN", GREY, pick(paired, r"CNN seed \d", 3)),
          ("Autoencoders", GREY, pick(base, r"AE-(Fung|TSBAD) seed \d", 6)),
          ("Robust covariance", GREY, pick(base, r"MCD", 1))],
-        [("Chronos-2, zero-shot", BLUE, pick(paired, r"Chronos-2 (joint|alone) \d+x\d+", 4)),
-         ("Chronos-2 + fallback", BLUE, pick(paired, r"Chronos-2 FF-clamped joint \d+x\d+", 2))],
-        [("Attacker's own model\u2020", INK2, pd.Series({"Oracle (attacker's decomposition) ROC-AUC": oracle},
+        [("Chronos-2, with or without fallback", BLUE, pick(paired, r"Chronos-2 (joint|alone|FF-clamped joint) \d+x\d+", 6))],
+        [("Model that built the swap\u2020", INK2, pd.Series({"Oracle (attacker's decomposition) ROC-AUC": oracle},
                                                        name="injection/nonlinear_swap/eval/overall.csv"))],
     ]
     fig, ax, rows, ys = rows_layout(groups, "Paired AUC, 30 injected segments (0.5 = no change)",
-                                    xlim=(0.44, 0.92), xticks=np.arange(0.5, 0.81, 0.1), sort=False)
+                                    xlim=(0.44, 0.92), xticks=np.arange(0.5, 0.81, 0.1), sort=False,
+                                    group_gap=0.3)
     w, h = fig.get_size_inches()
     left = ax.get_position().x0 * w
-    fig.set_size_inches(w, h + 0.75)                                    # room for the footnote
-    place_axes(fig, ax, left=left, right=0.3, bottom=0.95 + 0.75, top=1.05)
-    h += 0.75
+    fig.set_size_inches(w, h + 0.45)                                    # room for the footnote
+    place_axes(fig, ax, left=left, right=0.3, bottom=0.95 + 0.45, top=1.05)
+    h += 0.45
     ax.spines["left"].set_visible(False)
     add_refs(ax, [(0.5, "0.5 = no change", DASHED)])
     out = []
     for (label, color, values), y in zip(rows, ys):
-        hollow = color == INK2
+        hollow = color in (INK2, TEAL_SOFT)
+        edge = TEAL if color == TEAL_SOFT else INK2
         for v in values:
-            ax.plot(v, y, "o", ms=13, mfc=SURFACE if hollow else color, mec=INK2 if hollow else SURFACE,
+            ax.plot(v, y, "o", ms=13, mfc=SURFACE if hollow else color, mec=edge if hollow else SURFACE,
                     mew=2.5 if hollow else 2, zorder=3)
-        ax.text(values.max() + 0.012, y, value_text(values) + ("\u2020" if hollow else ""), va="center",
+        ax.text(values.max() + 0.012, y, value_text(values) + ("\u2020" if color == INK2 else ""), va="center",
                 ha="left", fontsize=FS_LABEL, color=INK, fontweight="semibold" if color == TEAL else "normal",
                 bbox=LABEL_BOX, zorder=4)
         out.append(record(label, values))
-    segments_caught = ev.loc[[i for i in ev.index if i.startswith(("Plain PCA", "Windowed PCA", "CNN seed",
-                                                                    "Chronos-2", "Cross-sensor"))],
-                             "segments_detected"]
-    caught = max(int(segments_caught.max()), int(drift.loc["A2 w60m lag30m", "swap segments detected"].split("/")[0]))
-    fig.text(0.012, 0.42 / h, "\u2020 Plain ROC-AUC: the attacker's model has no earlier run to pair with.",
-             ha="left", va="bottom", fontsize=FS_SMALL, color=INK2)
-    fig.text(0.012, 0.14 / h, "At their alarm thresholds, PCA, CNN, Chronos-2 and cross-sensor caught "
-             + ("none of the 30 segments." if caught == 0 else f"at most {caught} of 30 segments each."),
+
+    # caught at a threshold (real detections, per-sensor thresholds set on normal data): stated in the poster
+    # text beside this figure, so recorded in the CSV and printed here, not drawn
+    def caught(model):
+        r = per_sensor.loc[model]
+        return int(r["swap_real_detections"]), int(r["swap_segments"]), r["false_alarms_per_day"]
+    ours, total, ours_fa = caught(OURS)
+    wpca, _, wpca_fa = caught("Windowed PCA (w=50)")
+    others = ["Plain PCA", "CNN seed 0", "CNN seed 1", "CNN seed 2", "Cross-sensor W0 (same second)"]
+    rest = max(caught(m)[0] for m in others)
+    print(f"  caught at per-sensor thresholds: ours {ours}/{total} ({ours_fa:.1f} false alarms/day on real data), "
+          f"windowed PCA {wpca} ({wpca_fa:.0f}/day), PCA, CNN and same-second cross-sensor at most {rest}")
+    fig.text(0.012, 0.14 / h, "\u2020 Reference for how detectable the swap is; plain ROC-AUC, as it has no unswapped run to pair with.",
              ha="left", va="bottom", fontsize=FS_SMALL, color=INK2)
     add_legend(fig, [Line2D([], [], ls="none", marker="o", ms=13, mfc=c, mec=SURFACE, mew=2, label=t)
                      for c, t in ((TEAL, "Ours"), (GREY, "Classical"), (BLUE, "Foundation model"))]
                + [Line2D([], [], ls="none", label="One dot per seed or setting")])
+    out.append({"label": "caught at per-sensor thresholds (real detections)", "runs": 1,
+                "models": f"ours {ours}/{total} at {ours_fa:.2f} FA/day; windowed PCA {wpca}/{total} at "
+                          f"{wpca_fa:.1f} FA/day; {', '.join(others)}: at most {rest}",
+                "source": "baselines_compare/confirm_w2.csv (zero (B6), A0 per-sensor, full)"})
     finish(fig, "b2_blind_spot", out)
 
 
 # --------------------------------------------------------------------------
-# c1 (PREDICT): every detector on the 32 real attacks
+# c1 (PREDICT): attacks caught against false alarms, thresholds from normal data only
 # --------------------------------------------------------------------------
-def fig_c1_real_attacks():
-    base, tsfm = overall_vus_pr()
-    rand = random_level()
-    groups = [   # several values = seeds or settings, drawn as mean + range
-        [("Cross-sensor (ours)", TEAL, pick(base, r"Cross-sensor", 1))],
-        [("Windowed PCA", GREY, pick(base, r"Windowed PCA \(w=50\)", 1)),
-         ("PCA", GREY, pick(base, r"Plain PCA", 1)),
-         ("1D-CNN", GREY, pick(base, r"CNN seed \d", 3)),
-         ("Autoencoders", GREY, pick(base, r"AE-(Fung|TSBAD) seed \d", 6)),
-         ("Robust covariance", GREY, pick(base, r"MCD", 1))],
-        [("Chronos-2 + fallback", BLUE, pick(tsfm, r"Chronos-2 FF-clamped joint \d+x\d+", 6)),
-         ("Chronos-2, zero-shot", BLUE, pick(tsfm, r"Chronos-2 (joint|alone) \d+x\d+", 18))],
-    ]
-    fig, ax, rows, ys = rows_layout(groups, f"VUS-PR on {group_info()['attacks']} real attacks (higher is better)",
-                                    xticks=np.arange(0, 1.01, 0.2))
-    out = draw_bars(ax, rows, ys, below=rand["vus_pr"])
-    add_refs(ax, [(rand["vus_pr"], f"random scores {rand['vus_pr']:.3f}", DASHED)])
-    add_legend(fig, [Patch(color=TEAL, label="Ours"), Patch(color=GREY, label="Classical"),
-                     Patch(color=BLUE, label="Foundation model"),
-                     RangeKey([], [], label="Range over seeds or settings")])
-    finish(fig, "c1_real_attacks", out + [random_record(rand)])
+def fig_c1_operating_points():
+    t = confirm_rows(BUDGET)
+    budget = float(BUDGET.split("/")[0])
+
+    def point(model):
+        r = t.loc[model]
+        return {"model": model, "false_alarms_per_day": r["false_alarms_per_day"],
+                "caught": int(r["real_attacks_caught"]), "attacks": int(r["real_attacks"]),
+                "normal_time_alarmed": r["normal_time_alarmed"]}
+    ours, same_second = point(OURS), point("Cross-sensor W0, linear only")
+    wpca, pca = point("Windowed PCA (w=50)"), point("Plain PCA")
+    cnns = [point(f"CNN seed {s}") for s in (0, 1, 2)]
+    n = ours["attacks"]
+    if any(p["attacks"] != n for p in (same_second, wpca, pca, *cnns)):
+        raise SystemExit("c1: the detectors were not scored on the same attacks")
+
+    fig, ax = new_figure(10.5, 6.2, left=1.25, right=0.35, bottom=1.55, top=0.6)
+    ax.set_xscale("log")
+    ax.set_xlim(0.5, 400)
+    ax.set_ylim(0, 39)
+    ax.axvspan(budget, 400, color=LIGHT, lw=0, zorder=0)
+    ax.axvline(budget, color=INK2, lw=1.6, ls=DASHED, zorder=1.5)
+    ax.text(budget, 1.015, f"Budget: {budget:g} false alarms/day on normal data", transform=ax.get_xaxis_transform(),
+            ha="left", va="bottom", fontsize=FS_NOTE, color=INK2)
+    ax.text(380, 0.8, "over budget", ha="right", va="bottom", fontsize=FS_NOTE, color=INK2)
+
+    def dot(p, color, ms=13, hollow=False):
+        ax.plot(p["false_alarms_per_day"], p["caught"], "o", ms=ms, mfc=SURFACE if hollow else color,
+                mec=color if hollow else SURFACE, mew=2.5 if hollow else 2, zorder=4)
+
+    # same linear model, only the inputs change: the window's effect
+    ax.annotate("", xy=(ours["false_alarms_per_day"] * 1.25, ours["caught"] - 0.5),
+                xytext=(same_second["false_alarms_per_day"] / 1.2, same_second["caught"] + 0.5),
+                arrowprops={"arrowstyle": "-|>,head_length=0.7,head_width=0.35", "color": TEAL, "lw": 2.2,
+                            "shrinkA": 0, "shrinkB": 0}, zorder=3)
+    for c in cnns:
+        dot(c, GREY, ms=12)
+    dot(wpca, GREY, ms=12)
+    dot(pca, GREY, ms=12)
+    dot(same_second, TEAL, ms=14, hollow=True)
+    dot(ours, TEAL, ms=17)
+
+    ax.text(0.56, 35.4, "Cross-sensor, gapped window (ours)", ha="left", va="bottom",
+            fontsize=FS_LABEL, fontweight="semibold", color=INK, bbox=LABEL_BOX, zorder=5)
+    ax.text(0.56, 35.1, f"{ours['caught']} of {n} attacks at {ours['false_alarms_per_day']:.1f} false alarms/day,\n"
+            f"alarm on {percent(ours['normal_time_alarmed'])} of normal time", ha="left", va="top",
+            fontsize=FS_NOTE, color=INK, linespacing=1.25, bbox=LABEL_BOX, zorder=5)
+    ax.text(wpca["false_alarms_per_day"] * 1.3, wpca["caught"] + 0.25,
+            f"Windowed PCA: {wpca['caught']} at {wpca['false_alarms_per_day']:.1f}/day", ha="left", va="bottom",
+            fontsize=FS_NOTE, color=INK, bbox=LABEL_BOX, zorder=5)
+    ax.text(pca["false_alarms_per_day"] * 1.3, pca["caught"] - 0.25,
+            f"PCA: {pca['caught']} at {pca['false_alarms_per_day']:.1f}/day", ha="left", va="top",
+            fontsize=FS_NOTE, color=INK, bbox=LABEL_BOX, zorder=5)
+    fa = [c["false_alarms_per_day"] for c in cnns]
+    got = [c["caught"] for c in cnns]
+    shown = [c["normal_time_alarmed"] for c in cnns]
+    ax.text(380, min(got) - 1.4, f"1D-CNN, 3 seeds:\n{min(got)} to {max(got)} at {min(fa):.0f} to {max(fa):.0f}/day,\n"
+            f"alarm on {100 * min(shown):.0f} to {max(shown):.0%} of normal time", ha="right", va="top",
+            fontsize=FS_NOTE, color=INK, linespacing=1.25, bbox={**LABEL_BOX, "facecolor": LIGHT}, zorder=5)
+    ax.text(380, same_second["caught"] - 2.0,
+            f"Same linear model,\nsame-second inputs:\n{same_second['caught']} at "
+            f"{same_second['false_alarms_per_day']:.0f}/day", ha="right", va="top", fontsize=FS_NOTE, color=INK,
+            linespacing=1.25, bbox={**LABEL_BOX, "facecolor": LIGHT}, zorder=5)
+    ax.text(9, 26.8, "+ gapped window", ha="center", va="center", fontsize=FS_NOTE, fontweight="semibold",
+            color=INK, bbox=LABEL_BOX, zorder=5)
+
+    ax.xaxis.set_major_locator(FixedLocator([1, 3, 10, 30, 100, 300]))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_yticks([0, 8, 16, 24, 32])
+    ax.tick_params(labelsize=FS_TICK, pad=8)
+    ax.grid(True, color=GRID, lw=1.0)
+    ax.set_axisbelow(True)
+    ax.set_xlabel("False alarms per day on the test data (log scale)", fontsize=FS_NOTE, labelpad=12)
+    ax.set_ylabel(f"Attacks caught (of {n})", fontsize=FS_NOTE, labelpad=12)
+    w, h = fig.get_size_inches()
+    allowed = BUDGET.replace("/", " false alarms/")
+    fig.text(0.012, 0.42 / h, f"The same rule for every detector: threshold set on normal validation data only "
+             f"({allowed} allowed there),", ha="left", va="bottom", fontsize=FS_SMALL, color=INK2)
+    fig.text(0.012, 0.14 / h, "then applied unchanged to the test data.", ha="left", va="bottom", fontsize=FS_SMALL,
+             color=INK2)
+    out = [{**p, "label": label, "rule": BUDGET, "variant": "A0 shared", "source": "baselines_compare/confirm_w2.csv"}
+           for label, p in (("Cross-sensor, gapped window (ours)", ours), ("Same model, same-second inputs", same_second),
+                            ("Windowed PCA", wpca), ("PCA", pca), *(("1D-CNN", c) for c in cnns))]
+    finish(fig, "c1_operating_points", out)
 
 
 # --------------------------------------------------------------------------
-# c2 (PREDICT): false alarms, step by step
+# c2 (PREDICT): one model, four views of the data
 # --------------------------------------------------------------------------
-def fig_c2_false_alarms(mute="30 min", sensitivity="40 min", budget="2/day"):
-    m = pd.read_csv(RESULTS / "baselines_compare" / "post_attack_muting.csv")
-    m = m[m["rule"] == budget].set_index(["model", "version", "mute"])
-    steps = [("No drift\nhandling", TEAL, ("Cross-sensor", "A0", "none")),
-             ("+ drift\nrecentring", TEAL, ("Cross-sensor", "A2 recentred", "none")),
-             ("+ recovery\nnot counted*", TEAL, ("Cross-sensor", "A2 recentred", mute)),
-             ("Windowed PCA\n(same view*)", GREY, ("Windowed PCA (w=50)", "A0", mute))]
-    xs = [0, 1, 2, 3.45]
-    fig, ax = new_figure(10.5, 6.1, left=1.45, right=0.3, bottom=2.25, top=0.8)
-    ax.set_xlim(-0.6, 4.05)
-    ax.set_ylim(0, 205)
+LINEAR_VIEWS = (   # (slug, label under the bar, colour); what each reads comes from its summary.json
+    ("cross_sensor_w0lin", "Other sensors,\nthis second", TEAL_SOFT),
+    ("cross_sensor_w1lin", "Other sensors,\nlast 50 s", TEAL_SOFT),
+    ("cross_sensor_w3lin", "+ this sensor,\nlast 10 s", TEAL_SOFT),
+    ("cross_sensor_w2lin", "+ this sensor,\n30–60 s ago", TEAL),
+)
+
+
+def identical_rows():
+    """The rows confirm_w2.py scored every model on: rows every model (as it is, and
+    drift-recentred) scores on the Attack file and both swap files. Cached; stops
+    unless the count matches the one confirm_w2.py logged."""
+    cache = CACHE / "confirm_identical_rows.npy"
+    if cache.exists():
+        return np.load(cache)
+    from confirm_w2 import MODELS as CONFIRM_MODELS, SWAPS as CONFIRM_SWAPS
+    from accumulate_evidence import RECENTRE
+    from ics_tsfm.detect.recentre import recentre
+    ok = None
+    for slug in CONFIRM_MODELS:
+        for f in ("attack", *CONFIRM_SWAPS):
+            score = np.load(RESULTS / "drift" / "sensor_errors" / slug / f"{f}.npy").max(axis=1).astype(np.float64)
+            row_ok = np.isfinite(score) & np.isfinite(recentre(score[:, None], *RECENTRE)[:, 0])
+            ok = row_ok if ok is None else ok & row_ok
+    logged = re.search(r"([\d,]+) identical rows", (CONFIRM / "confirm_w2_log.txt").read_text())
+    if logged is None or ok.sum() != int(logged[1].replace(",", "")):
+        raise SystemExit(f"rebuilt {ok.sum():,} identical rows, confirm_w2.py logged {logged and logged[1]}")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    np.save(cache, ok)
+    return ok
+
+
+def linear_view_vus():
+    """VUS-PR (all attacks / without attack 28) of the four linear views and of random
+    scores, on confirm_w2.py's rows. Cached: each VUS takes about 2 minutes. Stops
+    unless the two views confirm_w2.py also scored come out the same."""
+    cache = CACHE / "linear_views_vus.json"
+    if cache.exists():
+        return json.loads(cache.read_text())
+    rows = identical_rows()
+    is_attack, not_28 = np.zeros(len(rows), bool), np.ones(len(rows), bool)
+    for a, b, number in CORRECTED_ATTACK_RANGES:
+        is_attack[a:b] = True
+        not_28[a:b] = not_28[a:b] & (number != 28)
+    scores = {slug: np.load(RESULTS / "drift" / "sensor_errors" / slug / "attack.npy").max(axis=1).astype(np.float64)
+              for slug, *_ in LINEAR_VIEWS}
+    scores["random"] = np.random.default_rng(0).random(len(rows))
+    print("  computing VUS-PR of the linear views on confirm_w2.py's rows (about 10 minutes, cached afterwards)")
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        jobs = {(k, which): pool.submit(vus, s[keep], is_attack[keep])
+                for k, s in scores.items() for which, keep in (("all", rows), ("no28", rows & not_28))}
+        out = {f"{k} {which}": job.result()[0] for (k, which), job in jobs.items()}
+    known = pd.read_csv(CONFIRM / "confirm_w2_vus.csv")
+    known = known[(known["variant"] == "A0 shared") & (known["part"] == "full")]
+    for slug, model in (("cross_sensor_w0lin", "Cross-sensor W0, linear only"), (OURS_ERRORS.name, OURS)):
+        for which in ("all", "no28"):
+            ref = known[(known["model"] == model) & (known["attacks"] == which)]["vus_pr"].iloc[0]
+            if abs(out[f"{slug} {which}"] - ref) > 1e-9:
+                raise SystemExit(f"{slug} {which}: VUS-PR {out[f'{slug} {which}']} here, {ref} in confirm_w2_vus.csv")
+    print("  check: the two views confirm_w2.py scored match confirm_w2_vus.csv")
+    out["rows"] = int(rows.sum())
+    CACHE.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(out, indent=2))
+    return out
+
+
+def fig_c2_window_ablation(which="all"):
+    v = linear_view_vus()
+    width, top, plot, below = 10.5, 0.65, 3.1, 2.4
+    height = top + plot + below
+    fig, ax = new_figure(width, height, left=1.65, right=0.3, bottom=below, top=top)
+    xs = np.arange(len(LINEAR_VIEWS))
+    ax.set_xlim(-0.55, len(LINEAR_VIEWS) - 0.45)
+    ax.set_ylim(0, 1.0)
     out = []
-    for (label, color, key), x in zip(steps, xs):
-        r = m.loc[key]
-        fa = r["V1_fa_per_day"]
-        rounded_bar(ax, x, fa, 0.56, color, vertical=True)
-        ax.text(x, fa + 3, f"{fa:.0f}" if fa >= 100 else f"{fa:.1f}", ha="center", va="bottom",
-                fontsize=FS_LABEL, color=INK, fontweight="semibold" if color == TEAL else "normal")
-        for offset, text in ((-62, f"{int(r['V1_attacks'])}/{int(r['attacks_total'])} attacks"),
-                             (-86, f"{percent(r['V1_normal_time_alarmed'])} alarmed")):
-            ax.annotate(text, xy=(x, 0), xycoords=("data", "axes fraction"), xytext=(0, offset),
-                        textcoords="offset points", ha="center", va="top", fontsize=FS_NOTE - 1, color=INK2)
-        out.append({"label": label.replace("\n", " "), "model": key[0], "version": key[1], "mute": key[2],
-                    "rule": budget, "false_alarms_per_day": fa, "attacks": int(r["V1_attacks"]),
-                    "attacks_total": int(r["attacks_total"]), "normal_time_alarmed": r["V1_normal_time_alarmed"],
-                    "source": "baselines_compare/post_attack_muting.csv (V1 columns)"})
-    first, last = out[0]["false_alarms_per_day"], out[2]["false_alarms_per_day"]
-    y_b = 176                                       # bracket clears both value labels (each ~19 units tall)
-    ax.plot([xs[0], xs[0], xs[2], xs[2]], [first + 26, y_b, y_b, last + 36], color=INK2, lw=1.6, zorder=3)
-    ax.text((xs[0] + xs[2]) / 2, y_b + 3, f"{first / last:.0f}\u00d7 fewer false alarms", ha="center", va="bottom",
-            fontsize=FS_NOTE, fontweight="semibold", color=INK)
-    ax.set_xticks(xs, [s[0] for s in steps], fontsize=FS_NOTE, color=INK, linespacing=1.15)
-    ax.set_yticks([0, 50, 100, 150])
+    for x, (slug, label, color) in zip(xs, LINEAR_VIEWS):
+        val = v[f"{slug} {which}"]
+        rounded_bar(ax, x, val, 0.58, color, vertical=True)
+        ax.text(x, val + 0.02, f"{val:.3f}", ha="center", va="bottom", fontsize=FS_LABEL, color=INK,
+                fontweight="semibold" if color == TEAL else "normal")
+        out.append({"label": label.replace("\n", " "), "model": slug, "attacks": which, "vus_pr": val,
+                    "rows": v["rows"], "source": "computed here on confirm_w2.py's rows (cache/linear_views_vus.json)"})
+    # the reading the poster states: other sensors' history helps a little, the sensor's own recent value adds
+    # little (under 0.02), its own value behind the 30 s gap lifts the detector most
+    ours, recent = out[3]["vus_pr"], out[2]["vus_pr"]
+    if not (out[1]["vus_pr"] > out[0]["vus_pr"] and abs(recent - out[1]["vus_pr"]) < 0.02
+            and ours > max(r["vus_pr"] for r in out[:3]) + 0.05):
+        raise SystemExit(f"c2: the four views no longer tell the story the notes state: {[r['vus_pr'] for r in out]}")
+    ax.text(xs[2], recent + 0.12, "little gain", ha="center", va="bottom", fontsize=FS_NOTE, color=INK2,
+            fontweight="semibold")
+    ax.text(xs[3], ours + 0.12, "ours", ha="center", va="bottom", fontsize=FS_NOTE, color="#0e7a54",
+            fontweight="semibold")
+    rand = v[f"random {which}"]
+    ax.axhline(rand, color=INK2, lw=1.6, ls=DASHED, zorder=1.5)
+    ax.set_xticks([])
+    ax.set_yticks(np.arange(0, 1.01, 0.2))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda val, _: "0" if val == 0 else f"{val:.1f}"))
     ax.tick_params(labelsize=FS_TICK, pad=8)
     ax.yaxis.grid(True, color=GRID, lw=1.0)
     ax.set_axisbelow(True)
     ax.spines["left"].set_visible(False)
-    ax.set_ylabel("False alarms per day", fontsize=FS_NOTE, labelpad=12)
-    sens = m.loc[("Cross-sensor", "A2 recentred", sensitivity), "V1_fa_per_day"]
-    w, h = fig.get_size_inches()
-    fig.text(0.012, 0.42 / h, f"Threshold set on normal data only ({budget.replace('/', ' alarms/')} on validation), "
-             "the same rule for every bar.", ha="left", va="bottom", fontsize=FS_SMALL, color=INK2)
-    fig.text(0.012, 0.14 / h, f"* Alarms within {mute} after an attack count as recovery "
-             f"(evaluation view; {sensitivity}: {sens:.1f}/day).", ha="left", va="bottom",
-             fontsize=FS_SMALL, color=INK2)
-    add_legend(fig, [Patch(color=TEAL, label="Cross-sensor (ours)"), Patch(color=GREY, label="Windowed PCA")])
-    out.append({"label": f"sensitivity: recovery window {sensitivity}", "model": "Cross-sensor",
-                "version": "A2 recentred", "mute": sensitivity, "rule": budget, "false_alarms_per_day": sens,
-                "source": "baselines_compare/post_attack_muting.csv (V1 columns)"})
-    finish(fig, "c2_false_alarms", out)
+    ax.set_ylabel("Detection score (VUS-PR)", fontsize=FS_NOTE, labelpad=12)
+
+    # under each bar, what the prediction reads: a dot for every delay it is given (other sensors on the top
+    # strip, the sensor itself below), read from the model's summary.json; the strips span the last 60 s
+    pos = ax.get_position()
+    slot = pos.width / len(LINEAR_VIEWS)
+    strip_w, strip_h, gap = 0.8 * slot, 0.15 / height, 0.11 / height
+    y_top = pos.y0 - 0.42 / height
+    for i, (slug, label, color) in enumerate(LINEAR_VIEWS):
+        summary = json.loads((RESULTS / "drift" / "sensor_errors" / slug / "summary.json").read_text())
+        if summary["nonlinear"] != "none":
+            raise SystemExit(f"c2: {slug} is not the linear-only model")
+        x0 = pos.x0 + (i + 0.1) * slot
+        p = fig.add_axes((x0, y_top - 2 * strip_h - gap, strip_w, 2 * strip_h + gap))
+        p.set_xlim(-62, 6)
+        p.set_ylim(0, 2 * strip_h + gap)
+        p.axis("off")
+        for row, lags in ((1, summary["lags"]), (0, summary["own_lags"])):
+            y = row * (strip_h + gap)
+            p.add_patch(Rectangle((-60, y), 60, strip_h, facecolor=LIGHT, edgecolor="none"))
+            p.plot([-lag for lag in lags], [y + strip_h / 2] * len(lags), "o", ms=7.5, mfc=TEAL, mec=SURFACE,
+                   mew=1.2, ls="none", zorder=3, clip_on=False)
+        p.plot(4.5, strip_h / 2, "o", ms=9, mfc=SURFACE, mec=INK, mew=1.8, zorder=4, clip_on=False)  # judged value
+        out[i].update(other_lags=" ".join(map(str, summary["lags"])), own_lags=" ".join(map(str, summary["own_lags"])))
+        fig.text(x0 + strip_w / 2, y_top - 2 * strip_h - gap - 0.14 / height, label, ha="center", va="top",
+                 fontsize=FS_NOTE, color=INK, linespacing=1.15,
+                 fontweight="semibold" if color == TEAL else "normal")
+    first = pos.x0 + 0.1 * slot
+    for row, text in ((1, "other sensors"), (0, "this sensor")):
+        fig.text(first - 0.08 / width, y_top - 2 * strip_h - gap + row * (strip_h + gap) + strip_h / 2, text,
+                 ha="right", va="center", fontsize=FS_SMALL, color=INK2)
+    for at, text, ha in ((-60, "60 s ago", "left"), (6, "now", "right")):    # the time scale, over the first strips
+        fig.text(first + (at + 62) / 68 * strip_w, y_top + 0.05 / height, text, ha=ha, va="bottom",
+                 fontsize=FS_SMALL, color=INK2)
+    fig.text(0.012, 0.42 / height, "Same linear regression in all four. Each dot is one reading the prediction uses "
+             "(one every 10 s; 1, 5 and 10 s ago", ha="left", va="bottom", fontsize=FS_SMALL, color=INK2)
+    fig.text(0.012, 0.14 / height, f"in the third); circle = the value it judges. Dashed line: random scores "
+             f"({rand:.2f}).", ha="left", va="bottom", fontsize=FS_SMALL, color=INK2)
+    finish(fig, "c2_window_ablation", out + [{"label": "random scores", "attacks": which, "vus_pr": rand,
+                                              "rows": v["rows"], "source": "uniform random, seed 0"}])
 
 
 FIGURES = {"a1": fig_a1_forecasters, "a2": fig_a2_copy_failure, "b1": fig_b1_swap_example,
-           "b2": fig_b2_blind_spot, "c1": fig_c1_real_attacks, "c2": fig_c2_false_alarms}
+           "b2": fig_b2_blind_spot, "c1": fig_c1_operating_points, "c2": fig_c2_window_ablation}
 
 
 def main():

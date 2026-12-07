@@ -46,6 +46,14 @@ ENVIRONMENT.md
 *.md
 !README.md
 
+# Final report: the LaTeX source, its build files and the generated figures
+# stay local; only the script that draws the figures is published.
+report/*
+!report/make_report_figures.py
+
+# Archives used to move results between machines
+*.zip
+
 # ---------------------------------------------------------------------------
 # Experiment outputs and model artifacts
 # ---------------------------------------------------------------------------

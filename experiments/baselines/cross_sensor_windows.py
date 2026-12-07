@@ -17,6 +17,12 @@ only (no trees on its residual), and W0 linear only.
   W2-lin  W2's inputs, linear regression only
   W0-lin  W0's inputs (same second), linear regression only
 
+Added later on 2026-12-05 so the window ablation uses one model throughout
+(the linear detector is the one kept): W1 and W3 with the linear part only.
+
+  W1-lin  W1's inputs, linear regression only
+  W3-lin  W3's inputs, linear regression only
+
 Each is fit like every model here: on Normal-file training rows (purged so no
 window crosses a seam; a random 150,000 of them, for memory), each sensor's
 error standardised by its validation spread, the row scored by its largest
@@ -64,7 +70,9 @@ WINDOWS = {"w1": ("Cross-sensor W1 (others' past)", OTHERS, (), "gbt"),
            "w2": ("Cross-sensor W2 (+ own past after a gap)", OTHERS, (30, 40, 50, 60), "gbt"),
            "w3": ("Cross-sensor W3 (+ own recent past)", OTHERS, (1, 5, 10), "gbt"),
            "w2lin": ("Cross-sensor W2, linear only", OTHERS, (30, 40, 50, 60), "none"),
-           "w0lin": ("Cross-sensor W0, linear only", (0,), (), "none")}
+           "w0lin": ("Cross-sensor W0, linear only", (0,), (), "none"),
+           "w1lin": ("Cross-sensor W1, linear only", OTHERS, (), "none"),
+           "w3lin": ("Cross-sensor W3, linear only", OTHERS, (1, 5, 10), "none")}
 TRAIN_ROWS = 150_000
 
 

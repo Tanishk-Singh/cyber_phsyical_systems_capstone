@@ -1,4 +1,4 @@
-"""Cross-sensor detector: predict every sensor from the others, right now.
+"""Cross-sensor detector: predict every sensor from the others.
 
 Every other detector in this project leans on time: PCA rebuilds a row from
 the directions normal rows share, the CNN and the forecasters predict the
@@ -7,14 +7,14 @@ sensor's own recent past (Chronos-2 scores like a last-value forecaster on
 SWaT). A smooth, in-range change to one sensor gets past all of them.
 
 This detector asks a different question, one sensor at a time: given the
-other sensors at this very second, what should this one read? For each
-sensor y, with X every other column,
+other sensors, what should this one read? It never sees the value it judges.
+For each sensor y, with X every other column,
 
     y = L(X) + N(X) + e
 
-L is the least-squares linear prediction and N a gradient-boosted tree model
-of what L misses (the nonlinear part: a level threshold at which the
-controller starts a pump, a flow that is zero unless a valve is open). The
+L is the least-squares linear prediction and N an optional gradient-boosted
+tree model of what L misses (the nonlinear part: a level threshold at which
+the controller starts a pump, a flow that is zero unless a valve is open). The
 score of a row is the largest standardised error over the sensors,
 max_j |e_j| / sd_j, with sd_j the spread of sensor j's error on validation
 rows: a row is as suspicious as its most surprising sensor.
@@ -24,9 +24,16 @@ attacked, is the attacker's model and oracle of the nonlinear-swap
 injection (ics_tsfm.injection). Here it is fit like every other detector:
 on Normal-file training rows only, with no idea which sensor an attack hits.
 
-No windows and no history: every row is scored on its own, so the detector
-cannot copy an attacker's values forward, and it has no context to drift
-with either.
+By default (lags=(0,), no own lags) every row is scored on its own: the
+same-second view, W0. A window of history can be added (see Decomposition):
+the other sensors' recent past (lags) and the target's own past (own_lags,
+never lag 0). The version the project keeps is W2 with the linear part only
+(nonlinear="none"): the other sensors at lags 0, 10, ..., 50 s plus the
+target's own value 30, 40, 50 and 60 s ago. The own value from behind a
+30-second gap gives the model a tank's mass balance (level now ~ level then
++ inflow - outflow) while a spoof younger than the gap cannot be copied into
+the prediction; with the own value of 1-10 s ago (W3) a held spoof would be
+copied forward, as a forecaster copies it.
 """
 from dataclasses import dataclass
 
