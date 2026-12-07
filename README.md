@@ -300,6 +300,27 @@ while the plant recovers.
 | Pinet, Cumin, Berlemont, Vaufreydaz (MiLeTS 2026) | Real benchmark anomalies are mostly univariate; marginal-preserving injections |
 | Liu, Ning, Reiter (CCS 2009) | Stealthy false data injection consistent with a linear model, the template for the swap |
 
+## Use of generative AI
+
+This project made substantive use of generative AI: Anthropic’s Claude, through the Claude Code assistant. It was
+used for (1) coding tasks mainly drafting the data loader,
+preprocessing, detectors, experiment scripts and tests, which
+the author reviewed step by step before each commit and ran; 
+
+Research direction and all the design ranging from prepossessing steps to all
+the ablations was decided by the author (2) analysis, proposing diagnostics and summarising result files; (3) literature,
+searching for and summarising related work, with key numbers
+checked against the papers; and (4) assisting in refining the
+poster text, the repository documentation and this report. The
+author made the research decisions (scope, pre-processing
+steps, relevant research papers to consider, column selection,
+startup cutoff, block size, the threshold rules, and which
+detector to keep), checked results against the saved output files
+and the project’s 180 automated tests, and takes responsibility
+for all content. Every reported number is computed by the
+project’s scripts from saved results, not produced by the AI
+directly.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
