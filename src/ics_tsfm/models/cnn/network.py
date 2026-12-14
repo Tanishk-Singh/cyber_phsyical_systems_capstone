@@ -21,10 +21,11 @@ from torch import nn
 
 
 class ConvNet(nn.Module):
-    """Maps a window (batch, history, n_columns) to a predicted row (batch, n_columns)."""
+    """Maps a window (batch, history, n_columns) to a predicted row (batch, n_columns),
+    or to n_outputs values (one sensor: n_outputs=1, for SensorCNNDetector)."""
 
     def __init__(self, n_columns: int, history: int = 200, layers: int = 8,
-                 filters: int = 32, kernel: int = 3):
+                 filters: int = 32, kernel: int = 3, n_outputs: int | None = None):
         super().__init__()
         out_len = history - layers * (kernel - 1)
         if out_len < 1:
@@ -36,7 +37,7 @@ class ConvNet(nn.Module):
                        nn.BatchNorm1d(filters, eps=1e-3, momentum=0.01)]
             in_ch = filters
         self.convs = nn.Sequential(*blocks)
-        self.head = nn.Linear(out_len * filters, n_columns)
+        self.head = nn.Linear(out_len * filters, n_columns if n_outputs is None else n_outputs)
         self._keras_init()
 
     def _keras_init(self):

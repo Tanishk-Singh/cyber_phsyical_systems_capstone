@@ -23,6 +23,13 @@ Added later on 2026-12-05 so the window ablation uses one model throughout
   W1-lin  W1's inputs, linear regression only
   W3-lin  W3's inputs, linear regression only
 
+Added 2026-12-14 (Afjal: same inputs, a different model): W0 and W2 with a
+64-64 ReLU network on the linear part's residual instead of the trees, so the
+inputs stay fixed and only the model class changes.
+
+  W0-mlp  W0's inputs, linear + network
+  W2-mlp  W2's inputs, linear + network
+
 Each is fit like every model here: on Normal-file training rows (purged so no
 window crosses a seam; a random 150,000 of them, for memory), each sensor's
 error standardised by its validation spread, the row scored by its largest
@@ -72,7 +79,9 @@ WINDOWS = {"w1": ("Cross-sensor W1 (others' past)", OTHERS, (), "gbt"),
            "w2lin": ("Cross-sensor W2, linear only", OTHERS, (30, 40, 50, 60), "none"),
            "w0lin": ("Cross-sensor W0, linear only", (0,), (), "none"),
            "w1lin": ("Cross-sensor W1, linear only", OTHERS, (), "none"),
-           "w3lin": ("Cross-sensor W3, linear only", OTHERS, (1, 5, 10), "none")}
+           "w3lin": ("Cross-sensor W3, linear only", OTHERS, (1, 5, 10), "none"),
+           "w0mlp": ("Cross-sensor W0, linear + network", (0,), (), "mlp"),
+           "w2mlp": ("Cross-sensor W2, linear + network", OTHERS, (30, 40, 50, 60), "mlp")}
 TRAIN_ROWS = 150_000
 
 

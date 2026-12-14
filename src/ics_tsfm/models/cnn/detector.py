@@ -56,6 +56,10 @@ class CNNDetector:
         self.verbose = verbose
 
     # ---------------------------------------------------------------- helpers
+    def _build(self, n_columns: int) -> ConvNet:
+        """A fresh network: reads every column, predicts every column."""
+        return ConvNet(n_columns, self.history, self.layers, self.filters, self.kernel)
+
     def _to_device(self, x: np.ndarray) -> torch.Tensor:
         return torch.as_tensor(x, dtype=torch.float32, device=self.device)
 
@@ -92,7 +96,7 @@ class CNNDetector:
             torch.backends.cudnn.benchmark = False
             torch.backends.cudnn.deterministic = True
 
-        self.model_ = ConvNet(x.shape[1], self.history, self.layers, self.filters, self.kernel).to(self.device)
+        self.model_ = self._build(x.shape[1]).to(self.device)
         # eps=1e-7 is Keras' Adam default (PyTorch's is 1e-8)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr, eps=1e-7)
         loss_fn = nn.MSELoss()
@@ -158,7 +162,7 @@ class CNNDetector:
         """Rebuild a trained detector saved with `save`."""
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         det = cls(**ckpt["config"], device=device, verbose=False)
-        det.model_ = ConvNet(n_columns, det.history, det.layers, det.filters, det.kernel).to(det.device)
+        det.model_ = det._build(n_columns).to(det.device)
         det.model_.load_state_dict(ckpt["state_dict"])
         det.history_, det.best_epoch_ = ckpt["history"], ckpt["best_epoch"]
         return det
