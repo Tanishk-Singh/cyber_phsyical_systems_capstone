@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("chronos")
 
-from ics_tsfm.models.tsfm import ForecastDetector  # noqa: E402
+from ics_tsfm.models.tsfm import ForecastDetector, GappedForecastDetector  # noqa: E402
 from ics_tsfm.models.tsfm.chronos2 import Chronos2Forecaster  # noqa: E402
 
 
@@ -78,9 +78,74 @@ def test_forecasts_are_repeatable_and_do_not_depend_on_the_batch_size(chronos):
         chronos.batch_size = 256
 
 
+def test_a_target_alone_gets_the_same_forecast_as_through_the_3d_input(chronos):
+    target = np.random.default_rng(4).standard_normal((7, 64)).astype(np.float32)
+    alone = chronos.predict(target[:, None, :], 12)[:, 0]
+    assert np.array_equal(chronos.predict_target(target, 12), alone)   # measured: identical
+
+
+def test_covariate_tasks_match_the_pipelines_own_dict_input(chronos):
+    """predict_target hands the pipeline pre-processed tasks; the pipeline's
+    documented input is a dict with named covariates. Named c00, c01, ...
+    (the pipeline sorts the names), both must give the same forecasts."""
+    rng = np.random.default_rng(5)
+    n, k, context, horizon = 6, 4, 64, 20
+    target = rng.standard_normal((n, context)).astype(np.float32)
+    past = rng.standard_normal((n, k, context)).astype(np.float32)
+    future = rng.standard_normal((n, k, horizon)).astype(np.float32)
+    names = [f"c{i:02d}" for i in range(k)]
+    dicts = [{"target": target[i], "past_covariates": dict(zip(names, past[i])),
+              "future_covariates": dict(zip(names, future[i]))} for i in range(n)]
+    official = chronos.pipeline.predict(dicts, prediction_length=horizon, batch_size=chronos.batch_size,
+                                        context_length=context)
+    official = np.stack([f[0, chronos._median].float().numpy() for f in official])
+    np.testing.assert_allclose(chronos.predict_target(target, horizon, past, future), official,
+                               atol=1e-5)   # measured: identical
+
+
+def test_known_future_covariates_are_used(chronos):
+    """The target is a random walk and the covariate is the same walk, known
+    over the forecast rows too: the covariate should pull the forecast towards
+    the truth, where the target alone cannot know where the walk goes."""
+    rng = np.random.default_rng(6)
+    with_cov, alone = [], []
+    for _ in range(8):
+        walk = np.cumsum(rng.standard_normal(96)).astype(np.float32)
+        y, truth = walk[:64], walk[64:]
+        with_cov.append(np.abs(chronos.predict_target(y[None], 32, walk[None, None, :64],
+                                                      walk[None, None, 64:])[0] - truth).mean())
+        alone.append(np.abs(chronos.predict_target(y[None], 32)[0] - truth).mean())
+    # measured 2026-12-14: with the covariate 1.05-1.45, alone 3.7-4.4
+    assert np.mean(with_cov) < 0.6 * np.mean(alone)
+
+
+def test_the_gapped_detector_never_shows_the_model_a_spoof_younger_than_the_gap(chronos):
+    """End to end with the real model: a held spoof on sensor 0 from row 200
+    on. Sensor 0's forecasts for rows less than 31 s after the spoof started
+    are those of the clean file; sensor 1, for which sensor 0 is a covariate,
+    sees it at once."""
+    rng = np.random.default_rng(7)
+    t = np.arange(400)
+    x = np.column_stack([np.sin(t / 15), np.cos(t / 15), np.sin(t / 7)]).astype(np.float32)
+    x += 0.05 * rng.standard_normal(x.shape).astype(np.float32)
+    spoofed = x.copy()
+    spoofed[200:, 0] = 2.0
+    det = GappedForecastDetector(chronos, targets=[0, 1], context=64, min_age=31, block=10, verbose=False)
+    origins = det.origins(np.datetime64("2015-12-28T10:00:00") + t.astype("timedelta64[s]"))
+    rows, _ = det.judged_rows(origins)
+    clean, attacked = det.predict(x, origins), det.predict(spoofed, origins)
+    assert clean.shape == (len(origins), 2, 10) and np.isfinite(clean).all()
+    clean, attacked = (f.transpose(0, 2, 1).reshape(-1, 2) for f in (clean, attacked))
+    early = (rows >= 200) & (rows < 231)
+    np.testing.assert_allclose(attacked[early, 0], clean[early, 0], atol=1e-5)
+    assert np.abs(attacked[early, 1] - clean[early, 1]).max() > 1e-3
+
+
 def test_a_context_longer_than_the_model_reads_is_refused(chronos):
     with pytest.raises(ValueError, match="longer"):
         chronos.predict(np.zeros((1, 1, chronos.max_context + 1), np.float32), 1)
+    with pytest.raises(ValueError, match="longer"):
+        chronos.predict_target(np.zeros((1, chronos.max_context + 1), np.float32), 1)
 
 
 def test_the_real_model_copies_a_held_sensor_like_lowe_et_al_report(chronos):

@@ -79,6 +79,55 @@ class Chronos2Forecaster:
         # one (n_variates, n_quantiles, horizon) tensor per series -> median
         return np.stack([f[:, self._median].float().cpu().numpy() for f in forecasts])
 
+    def predict_target(self, target: np.ndarray, horizon: int, past_covariates: np.ndarray | None = None,
+                       future_covariates: np.ndarray | None = None) -> np.ndarray:
+        """(n_tasks, horizon) median forecasts of ONE target series per task,
+        for GappedForecastDetector (gapped.py).
+
+        target: (n_tasks, context), oldest value first. past_covariates:
+        (n_tasks, k, context), other series over the same rows, and
+        future_covariates: (n_tasks, k, horizon), their values over the
+        forecast rows (Chronos-2's "known future covariates"); both None for
+        a target on its own.
+
+        Each task goes to the pipeline in its pre-processed input form (the
+        third input form Chronos2Pipeline.predict accepts): the target in row
+        0 and the covariates below it, with the target's future marked
+        unknown (NaN). That is what the pipeline builds itself from a dict
+        with named covariates, without naming 35 columns per task
+        (tests/test_chronos2.py checks that both give the same forecasts).
+        Every task is its own group, so tasks never see each other.
+        """
+        import torch
+
+        target = np.asarray(target, np.float32)
+        if target.ndim != 2:
+            raise ValueError(f"target must be (n_tasks, context), got {target.shape}")
+        n, context = target.shape
+        if context > self.max_context:
+            raise ValueError(f"context {context} is longer than Chronos-2 reads ({self.max_context})")
+        if (past_covariates is None) != (future_covariates is None):
+            raise ValueError("give both past and future covariates, or neither")
+        unknown = np.full((n, 1, horizon), np.nan, np.float32)
+        if past_covariates is None:
+            k, past, future = 0, target[:, None, :], unknown
+        else:
+            past_covariates = np.asarray(past_covariates, np.float32)
+            future_covariates = np.asarray(future_covariates, np.float32)
+            k = past_covariates.shape[1]
+            if past_covariates.shape != (n, k, context) or future_covariates.shape != (n, k, horizon):
+                raise ValueError(f"covariates must be {(n, k, context)} and {(n, k, horizon)}, got "
+                                 f"{past_covariates.shape} and {future_covariates.shape}")
+            past = np.concatenate([target[:, None, :], past_covariates], axis=1)
+            future = np.concatenate([unknown, future_covariates], axis=1)
+        past, future = torch.from_numpy(np.ascontiguousarray(past)), torch.from_numpy(np.ascontiguousarray(future))
+        tasks = [{"context": past[i], "future_covariates": future[i], "n_targets": 1,
+                  "n_covariates": k, "n_future_covariates": k} for i in range(n)]
+        forecasts = self.pipeline.predict(tasks, prediction_length=horizon, batch_size=self.batch_size,
+                                          context_length=context)
+        # one (1 target, n_quantiles, horizon) tensor per task -> median
+        return np.stack([f[0, self._median].float().cpu().numpy() for f in forecasts])
+
     def config(self) -> dict:
         return {"forecaster": "chronos-2", "model_id": self.model_id, "revision": self.revision,
                 "dtype": self.dtype}

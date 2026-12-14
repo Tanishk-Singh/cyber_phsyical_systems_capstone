@@ -87,6 +87,25 @@ def replace_file(tmp: Path, path: Path, attempts: int = 10) -> None:
             time.sleep(0.1 * (attempt + 1))
 
 
+def open_cache(cache_dir, manifest: dict) -> Path:
+    """Create cache_dir holding this run's manifest, or check that the
+    manifest already in it describes this same run (a folder never mixes
+    chunks from two runs)."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / "manifest.json"
+    if path.exists():
+        saved = json.loads(path.read_text())
+        if saved != manifest:
+            changed = sorted(k for k in manifest.keys() | saved.keys()
+                             if k not in saved or k not in manifest or saved[k] != manifest[k])
+            raise ValueError(f"{cache_dir} holds a different run (differs in {changed}); "
+                             "delete it or pass another cache_dir")
+    else:
+        path.write_text(json.dumps(manifest, indent=2))
+    return cache_dir
+
+
 class Forecaster(Protocol):
     """What ForecastDetector needs from a model (Chronos-2, Moirai, a fake)."""
 
@@ -204,20 +223,7 @@ class ForecastDetector:
     def _open_cache(self, cache_dir, x: np.ndarray, rows: np.ndarray) -> Path:
         """Create cache_dir with this run's manifest, or check that the
         manifest already in it describes this same run."""
-        cache_dir = Path(cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        manifest = self._manifest(x, rows)
-        path = cache_dir / "manifest.json"
-        if path.exists():
-            saved = json.loads(path.read_text())
-            if saved != manifest:
-                changed = sorted(k for k in manifest.keys() | saved.keys()
-                                 if k not in saved or k not in manifest or saved[k] != manifest[k])
-                raise ValueError(f"{cache_dir} holds a different run (differs in {changed}); "
-                                 "delete it or pass another cache_dir")
-        else:
-            path.write_text(json.dumps(manifest, indent=2))
-        return cache_dir
+        return open_cache(cache_dir, self._manifest(x, rows))
 
     def predict(self, x: np.ndarray, rows: np.ndarray, cache_dir=None) -> np.ndarray:
         """(len(rows), n_sensors) forecast for each row, in the order given."""
