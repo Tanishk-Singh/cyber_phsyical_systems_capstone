@@ -9,23 +9,28 @@ src/ics_tsfm/models/cnn/sensor.py):
     step 1  standard   the same network, one per sensor, nothing hidden
     step 2  gapped     the same, with the sensor's own last 29 s hidden: its
                        newest visible value is 30 s old, as W2's own lag 30
+    step 3  matched    W2's window (added 2026-12-15): rows [i - 60, i], so
+                       the other columns are seen up to the judged second
+                       (W2's lags 0-50) and the sensor's own values 30 to 60 s
+                       old (W2's own lags 30-60)
 
 Steps 1 and 2 differ only in the gap, so they answer "did the gap help the
 CNN?"; step 1 against step 0 shows what predicting one sensor at a time does
-on its own. Everything else is the original's: 8 conv layers x 32 filters,
-history 200 (rows [i - 200, i), nothing at row i), the same leak-free
-training windows, Adam, batch 512, early stopping, seeds 0, 1, 2. A version
-with W2's exact window (60 s, the other sensors at row i too) comes later.
+on its own. Step 3 sees what W2 sees, every second where W2 takes one value
+every 10 s, so step 3 against W2 is "same input, different model". Everything
+else is the original's: 8 conv layers x 32 filters, the same leak-free
+training windows, Adam, batch 512, early stopping, seeds 0, 1, 2. Steps 1
+and 2 keep the original's history 200 (rows [i - 200, i), nothing at row i).
 
 Scores: each sensor's signed error (actual - prediction) divided by its
 spread on the validation rows; the row scores its largest one, as W2.
 
 What it writes (results/ is git-ignored)
 ----------------------------------------
-  results/cnn_sensors/<version>_h200/seed<s>/<sensor>.pt     the 17 trained networks
-  results/cnn_sensors/<version>_h200/seed<s>/<file>_errors.npy
+  results/cnn_sensors/<version>_h<history>/seed<s>/<sensor>.pt     the 17 trained networks
+  results/cnn_sensors/<version>_h<history>/seed<s>/<file>_errors.npy
                         (rows of the file, 17) signed errors, NaN = not scored
-  results/drift/sensor_errors/cnn_sensors_<version>_h200_seed<s>/
+  results/drift/sensor_errors/cnn_sensors_<version>_h<history>_seed<s>/
                         normal, attack, swap, swap_lagged: standardised |error|
                         (combined by max) and summary.json, read by the
                         evaluation scripts
@@ -38,9 +43,15 @@ are kept, so rerunning the same command only does the unfinished work; seed
 Run from the repo root:
 
     python experiments/cnn/run_swat_cnn_sensors.py --smoke           # time one training, estimate the rest
-    python experiments/cnn/run_swat_cnn_sensors.py --max-hours 12    # lab: steps 1 and 2, 102 networks
+    python experiments/cnn/run_swat_cnn_sensors.py --max-hours 12    # lab: steps 1-3, 153 networks
     python experiments/cnn/run_swat_cnn_sensors.py --parts original  # laptop: step 0
     python experiments/cnn/run_swat_cnn_sensors.py --pack            # lab: zip what the laptop needs
+
+--versions picks steps, e.g. step 3 alone (51 networks), then its zip,
+cnn_sensors_matched_lab.zip:
+
+    python experiments/cnn/run_swat_cnn_sensors.py --versions matched --max-hours 12
+    python experiments/cnn/run_swat_cnn_sensors.py --versions matched --pack
 """
 import argparse
 import json
@@ -67,9 +78,13 @@ OUT_DIR = RESULTS / "cnn_sensors"
 ERRORS_DIR = RESULTS / "drift" / "sensor_errors"
 SWAPS = {"swap": RESULTS / "injection" / "nonlinear_swap", "swap_lagged": RESULTS / "injection" / "nonlinear_swap_lagged"}
 FILES = ("normal", "attack", *SWAPS)
-VERSIONS = {"standard": 1, "gapped": 30}   # min_age: the age of the newest own value the network sees
+# min_age: the age of the newest own value the network sees; history: rows before row i;
+# now: the window includes row i itself (the other columns at the judged second), see sensor.py
+VERSIONS = {"standard": {"min_age": 1, "history": 200, "now": False},
+            "gapped": {"min_age": 30, "history": 200, "now": False},
+            "matched": {"min_age": 30, "history": 60, "now": True}}
 SEEDS = (0, 1, 2)
-HISTORY = 200
+HISTORY = 200   # the original CNN's (step 0)
 
 
 class StopNow(Exception):
@@ -125,17 +140,19 @@ def export(per_sensor, columns, is_val, slug, label, source, info):
 # ----------------------------------------------------------------- steps 1 and 2
 def run_sensors(split, files, targets, args, deadline):
     columns = [split.columns[t] for t in targets]
-    train, val = split.anchors(HISTORY)
     for seed in args.seeds:
         for version in args.versions:
-            min_age = VERSIONS[version]
-            folder = OUT_DIR / f"{version}_h{HISTORY}" / f"seed{seed}"
-            slug = f"cnn_sensors_{version}_h{HISTORY}_seed{seed}"
+            spec = VERSIONS[version]
+            history = spec["history"]
+            folder = OUT_DIR / f"{version}_h{history}" / f"seed{seed}"
+            slug = f"cnn_sensors_{version}_h{history}_seed{seed}"
             if (ERRORS_DIR / slug / "summary.json").exists():
                 print(f"\n{version}, seed {seed}: already done, skipped")
                 continue
             folder.mkdir(parents=True, exist_ok=True)
-            print(f"\n=== {version} (newest own value {min_age} s old), seed {seed} ===", flush=True)
+            train, val = split.anchors(history)
+            print(f"\n=== {version} (history {history} s, newest own value {spec['min_age']} s old"
+                  f"{', other columns up to the judged second' if spec['now'] else ''}), seed {seed} ===", flush=True)
             detectors, minutes = [], {}
             for t, name in zip(targets, columns):
                 path = folder / f"{name}.pt"
@@ -145,7 +162,7 @@ def run_sensors(split, files, targets, args, deadline):
                 if deadline is not None and time.time() >= deadline:
                     raise StopNow(f"time limit reached before {version} seed {seed} {name}")
                 start = time.perf_counter()
-                det = SensorCNNDetector(t, min_age, history=HISTORY, seed=seed, verbose=False)
+                det = SensorCNNDetector(t, **spec, seed=seed, verbose=False)
                 det.fit(split.normal, train, val)
                 det.save(path)
                 minutes[name] = (time.perf_counter() - start) / 60
@@ -158,14 +175,14 @@ def run_sensors(split, files, targets, args, deadline):
                 if path.exists():
                     per_sensor[f] = np.load(path)
                     continue
-                rows = np.flatnonzero(contiguous_anchors(ts, HISTORY))
+                rows = np.flatnonzero(contiguous_anchors(ts, history))
                 e = np.full((len(x), len(targets)), np.nan, np.float32)
                 for j, det in enumerate(detectors):
                     e[rows, j] = det.signed_errors(x, rows)
                 save_npy(path, e)
                 per_sensor[f] = e
             export(per_sensor, columns, split.is_val, slug, f"CNN, one per sensor, {version}, seed {seed}",
-                   rel(folder), {"version": version, "min_age": min_age, "history": HISTORY, "seed": seed,
+                   rel(folder), {"version": version, **spec, "seed": seed,
                                  "epochs": {d.target: len(d.history_) for d in detectors},
                                  "minutes_this_run": minutes})
 
@@ -210,13 +227,13 @@ def run_original(split, files, targets, args):
 def run_smoke(split, targets, args):
     """Train one network per version for two epochs on the full training
     set, score one file, and estimate the full run."""
-    train, val = split.anchors(HISTORY)
     t = split.columns.index("LIT301")
-    rows = np.flatnonzero(contiguous_anchors(split.test_timestamps, HISTORY))
     report = {"device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu", "versions": {}}
     for version in args.versions:
-        det = SensorCNNDetector(t, VERSIONS[version], history=HISTORY, seed=0, max_epochs=2, patience=99,
-                                verbose=False)
+        spec = VERSIONS[version]
+        train, val = split.anchors(spec["history"])
+        rows = np.flatnonzero(contiguous_anchors(split.test_timestamps, spec["history"]))
+        det = SensorCNNDetector(t, **spec, seed=0, max_epochs=2, patience=99, verbose=False)
         start = time.perf_counter()
         det.fit(split.normal, train, val)
         per_epoch = (time.perf_counter() - start) / 2
@@ -236,12 +253,23 @@ def run_smoke(split, targets, args):
     print(f"wrote {rel(path)}")
 
 
-def pack():
-    """Zip the evaluation files, networks and log: what the laptop needs."""
+def pack_files(versions):
+    """What the laptop needs for these versions: evaluation files, networks and the logs."""
+    files = []
+    for version in versions:
+        name = f"{version}_h{VERSIONS[version]['history']}"
+        files += sorted(p for p in ERRORS_DIR.glob(f"cnn_sensors_{name}_seed*/*") if p.is_file())
+        files += sorted(p for p in (OUT_DIR / name).rglob("*") if p.is_file() and not p.name.endswith("_errors.npy"))
+    return files + [p for p in (OUT_DIR / "run_log.txt", OUT_DIR / "smoke_log.txt") if p.exists()]
+
+
+def pack(versions):
+    """Zip pack_files(versions) in the repo root: cnn_sensors_lab.zip for every
+    version, cnn_sensors_<versions>_lab.zip for a few."""
     import zipfile
-    path = REPO_ROOT / "cnn_sensors_lab.zip"
-    files = sorted(p for p in (ERRORS_DIR).glob("cnn_sensors_*/*") if p.is_file())
-    files += sorted(p for p in OUT_DIR.rglob("*") if p.is_file() and not p.name.endswith("_errors.npy"))
+    tag = "" if list(versions) == list(VERSIONS) else "_" + "_".join(versions)
+    path = REPO_ROOT / f"cnn_sensors{tag}_lab.zip"
+    files = pack_files(versions)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for p in files:
             z.write(p, rel(p))
@@ -262,7 +290,7 @@ def main():
     parser.add_argument("--pack", action="store_true")
     args = parser.parse_args()
     if args.pack:
-        pack()
+        pack(args.versions)
         return
     warnings.simplefilter("ignore")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -285,8 +313,8 @@ def main():
         print(f"\nSTOPPED: {stop}. Everything finished is saved; run the same command again to continue:\n"
               f"    python experiments/cnn/run_swat_cnn_sensors.py {' '.join(sys.argv[1:])}")
         return
-    print("\nDone." + (" Run --pack and bring cnn_sensors_lab.zip back to the laptop." if "sensors" in args.parts
-                       else ""))
+    print("\nDone." + (" Run the same command with --pack and bring the zip it names back to the laptop."
+                       if "sensors" in args.parts else ""))
 
 
 if __name__ == "__main__":

@@ -73,17 +73,12 @@ def vus_job(scores, labels):
     return vus(scores, labels)[0]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--context", type=int, default=128)
-    parser.add_argument("--workers", type=int, default=2, help="VUS-PR processes (about 2 GB each)")
-    args = parser.parse_args()
+def evaluate(names, tag, workers=2):
+    """Evaluate {sensor_errors folder: label} on the same rows; writes <tag>.csv and <tag>_vus.csv, returns both."""
     warnings.simplefilter("ignore")
-    tag = f"gapped_chronos2{'' if args.context == 128 else f'_I{args.context}'}"
-
     print("Loading per-sensor errors...")
     scores = {}
-    for slug, name in models(args.context).items():
+    for slug, name in names.items():
         d = ERRORS_DIR / slug
         files = ("normal", "attack", *SWAPS)
         if not (d / "summary.json").exists() or not all((d / f"{f}.npy").exists() for f in files):
@@ -165,7 +160,7 @@ def main():
 
     print("\nVUS-PR of the standard score (A0 shared), the same rows...", flush=True)
     jobs = {}
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    with ProcessPoolExecutor(max_workers=workers) as pool:
         for (model, variant), s in scores.items():
             if variant != "A0 shared":
                 continue
@@ -177,6 +172,15 @@ def main():
     vus_table.to_csv(OUT_DIR / f"{tag}_vus.csv")
     print(vus_table.round(3).to_string())
     print(f"\nwrote {(OUT_DIR / f'{tag}_vus.csv').relative_to(REPO_ROOT)}")
+    return table, vus_table
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--context", type=int, default=128)
+    parser.add_argument("--workers", type=int, default=2, help="VUS-PR processes (about 2 GB each)")
+    args = parser.parse_args()
+    evaluate(models(args.context), f"gapped_chronos2{'' if args.context == 128 else f'_I{args.context}'}", args.workers)
 
 
 if __name__ == "__main__":

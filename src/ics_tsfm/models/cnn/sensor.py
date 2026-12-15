@@ -23,6 +23,20 @@ learns that those positions carry nothing.
 Worked example, history 6, min_age 3, target column 1, row i = 10: the
 window is rows 4-9 of every column; column 1's rows 8 and 9 are set to 0,
 so the newest value of column 1 the network sees is row 7, 3 rows old.
+
+now=True gives the network W2's view of time instead: the window runs to
+row i itself, rows [i - history, i] (history + 1 rows), so the other
+columns' values at the judged second are seen, like W2's lag 0. The target's
+own row i is what is predicted, so it is always hidden: with now=True the
+target's last min_age rows are hidden and its newest visible value is still
+min_age rows old. W2's window is history 60, min_age 30, now=True: the other
+columns over the last 60 s and at the judged second, the sensor's own values
+30 to 60 s old (W2 reads them every 10 s, the network every second).
+
+Worked example, history 6, min_age 3, target column 1, row i = 10, now=True:
+the window is rows 4-10 of every column; column 1's rows 8, 9 and 10 are set
+to 0, so its newest visible value is row 7, 3 rows old, while the other
+columns' row 10 is seen.
 """
 import numpy as np
 import torch
@@ -40,23 +54,26 @@ class SensorCNNDetector(CNNDetector):
         errors = det.signed_errors(split.test, rows)   # actual - prediction, one per row
     """
 
-    def __init__(self, target: int, min_age: int = 1, **kwargs):
+    def __init__(self, target: int, min_age: int = 1, now: bool = False, **kwargs):
         super().__init__(**kwargs)
         if not 1 <= min_age <= self.history:
             raise ValueError(f"min_age must be between 1 and the history ({self.history}), got {min_age}")
-        self.target, self.min_age = target, min_age
+        self.target, self.min_age, self.now = target, min_age, bool(now)
 
     def _build(self, n_columns: int) -> ConvNet:
-        """A fresh network: reads every column, predicts the one sensor."""
-        return ConvNet(n_columns, self.history, self.layers, self.filters, self.kernel, n_outputs=1)
+        """A fresh network: reads every column over the window, predicts the one sensor."""
+        return ConvNet(n_columns, self.history + self.now, self.layers, self.filters, self.kernel, n_outputs=1)
 
     def _gather(self, x_dev: torch.Tensor, anchors: torch.Tensor):
-        """Windows rows [i - history, i), with the target's last min_age - 1
-        rows hidden, and the target's value at row i, (batch, 1)."""
-        windows, rows = super()._gather(x_dev, anchors)   # advanced indexing: both are new tensors
-        if self.min_age > 1:
-            windows[:, -(self.min_age - 1):, self.target] = 0.0
-        return windows, rows[:, self.target:self.target + 1]
+        """Windows rows [i - history, i), or [i - history, i] with now, with the
+        target's values younger than min_age rows hidden, and the target's
+        value at row i, (batch, 1)."""
+        offsets = torch.arange(-self.history, int(self.now), device=self.device)
+        windows = x_dev[anchors[:, None] + offsets]   # advanced indexing: a new tensor
+        hidden = self.min_age - 1 + self.now          # with now, row i itself too
+        if hidden:
+            windows[:, -hidden:, self.target] = 0.0
+        return windows, x_dev[anchors, self.target:self.target + 1]
 
     @torch.no_grad()
     def signed_errors(self, x: np.ndarray, anchors: np.ndarray, batch_size: int = 8192) -> np.ndarray:
@@ -74,4 +91,4 @@ class SensorCNNDetector(CNNDetector):
         raise NotImplementedError("one sensor: use signed_errors")
 
     def config(self) -> dict:
-        return {**super().config(), "target": self.target, "min_age": self.min_age}
+        return {**super().config(), "target": self.target, "min_age": self.min_age, "now": self.now}
