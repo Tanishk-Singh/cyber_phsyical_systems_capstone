@@ -60,6 +60,7 @@ VARIANTS = [(drift, per) for drift in ("A0", "A2") for per in (False, True)]
 def models(context):
     arms = {"D": "gap + other sensors", "B": "gap only", "C": "other sensors only", "A": "plain (no gap, no others)"}
     out = {f"chronos2_gapped_{a}_I{context}": f"Chronos-2 {a}: {label}" for a, label in arms.items()}
+    out.update({f"chronos2_gapped_ft_{a}_I{context}": f"Chronos-2 fine-tuned {a}: {label}" for a, label in arms.items()})
     out.update({f"chronos2_gapped_{a}_I{context}_mae": f"Chronos-2 {a}, mean |error| (Lowe)" for a in ("D", "A")})
     out.update({f"last_value_gapped_{a}_I{context}": f"Last value {a}" for a in ("B", "A")})
     return {**out, **REFERENCES}

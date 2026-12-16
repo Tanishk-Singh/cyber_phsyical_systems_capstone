@@ -29,11 +29,27 @@ What the model does with a context (read from chronos-forecasting 2.3.2)
 - The forecast is a set of quantiles; the point forecast used here is the
   median (quantile 0.5).
 """
+import hashlib
+from pathlib import Path
+
 import numpy as np
 
 MODEL_ID = "amazon/chronos-2"
 REVISION = "29ec3766d36d6f73f0696f85560a422f50e8498c"
 WEIGHTS_SHA256 = "ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42"
+
+
+def weights_sha256(folder) -> str:
+    """SHA-256 over a saved checkpoint's weight files (*.safetensors, in name order)."""
+    files = sorted(Path(folder).glob("*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"no *.safetensors in {folder}")
+    h = hashlib.sha256()
+    for f in files:
+        with open(f, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+    return h.hexdigest()
 
 
 class Chronos2Forecaster:
@@ -49,14 +65,20 @@ class Chronos2Forecaster:
     returned forecasts stay float32 either way (the pipeline does this). On
     the laptop bfloat16 moved forecasts by 0.0005 on average; on the lab's
     RTX 5080 half precision runs about 3x faster than float32.
+
+    model_id may also be a local folder holding a fine-tuned checkpoint
+    (finetune.py; pass revision=None): its weights' hash then goes into
+    config(), so a forecast cache never mixes two different checkpoints
+    saved under the same folder.
     """
 
     def __init__(self, device: str | None = None, batch_size: int = 256,
-                 dtype: str = "float32", model_id: str = MODEL_ID, revision: str = REVISION):
+                 dtype: str = "float32", model_id: str = MODEL_ID, revision: str | None = REVISION):
         import torch
         from chronos import Chronos2Pipeline
 
-        self.model_id, self.revision, self.batch_size, self.dtype = model_id, revision, batch_size, dtype
+        self.model_id, self.revision, self.batch_size, self.dtype = str(model_id), revision, batch_size, dtype
+        self.weights_sha256 = weights_sha256(model_id) if Path(model_id).is_dir() else None
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.pipeline = Chronos2Pipeline.from_pretrained(model_id, revision=revision, device_map=device)
         self.pipeline.model.to(getattr(torch, dtype))
@@ -129,5 +151,7 @@ class Chronos2Forecaster:
         return np.stack([f[0, self._median].float().cpu().numpy() for f in forecasts])
 
     def config(self) -> dict:
-        return {"forecaster": "chronos-2", "model_id": self.model_id, "revision": self.revision,
-                "dtype": self.dtype}
+        out = {"forecaster": "chronos-2", "model_id": self.model_id, "revision": self.revision, "dtype": self.dtype}
+        if self.weights_sha256 is not None:   # a local checkpoint; the hub model's config stays as it was
+            out["weights_sha256"] = self.weights_sha256
+        return out

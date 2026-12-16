@@ -3,8 +3,10 @@
 forecast.py holds the model-independent part (origins, horizon, joint vs
 per-sensor, chunked resumable runs); fallback.py adds Forecast Fallback on
 top of it; gapped.py judges each sensor from the other columns and its own
-values behind a gap; each model gets a small adapter that implements the
-Forecaster protocol (and TargetForecaster for gapped.py).
+values behind a gap; finetune.py fine-tunes Chronos-2 on gapped.py's tasks
+(imported from its module, like chronos2.py, as it needs transformers); each
+model gets a small adapter that implements the Forecaster protocol (and
+TargetForecaster for gapped.py).
 """
 from ics_tsfm.models.tsfm.fallback import (FF_PERCENTILE, FF_TRIGGER, ForecastFallbackDetector,
                                            fallback_thresholds, spread_blocks)

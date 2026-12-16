@@ -68,6 +68,10 @@ A file whose errors exist is skipped, so rerunning the same command only does
 the unfinished work. --forecaster last_value writes the same layout to
 results/tsfm/controls_gapped/ (CPU, minutes): "the value min_age s ago", the
 no-skill reference. It ignores covariates, so run it for A and B only.
+--forecaster chronos2_ft scores with Chronos-2 fine-tuned on the normal week
+(finetune_swat_chronos2_gapped.py; one model per arm, the one its
+results/tsfm/chronos2_finetuned/<arm>_I<context>/selected.json names) and
+writes the same layout to results/tsfm/chronos2_gapped_ft/.
 
 --pack (on the lab PC) zips the finished results without the forecast caches
 into chronos2_gapped_lab.zip at the repo root, to bring back to the laptop.
@@ -95,6 +99,9 @@ Run from the repo root:
     python experiments/tsfm/run_swat_chronos2_gapped.py --forecaster last_value --arms A B
     python experiments/tsfm/run_swat_chronos2_gapped.py --pack       # lab: zip the results to bring back
     python experiments/tsfm/run_swat_chronos2_gapped.py --export     # laptop: files for the evaluation scripts
+    python experiments/tsfm/run_swat_chronos2_gapped.py --forecaster chronos2_ft --context 128 --arms D C B A
+    python experiments/tsfm/run_swat_chronos2_gapped.py --forecaster chronos2_ft --pack   # results + fine-tuning logs
+    python experiments/tsfm/run_swat_chronos2_gapped.py --forecaster chronos2_ft --context 128 --arms D C B A --export
 """
 import argparse
 import json
@@ -119,9 +126,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_swat_chronos2 import SWAT_DIR, Tee, device_of, stop_time  # noqa: E402
 
 RESULTS = REPO_ROOT / "results"
-OUT_DIRS = {"chronos2": RESULTS / "tsfm" / "chronos2_gapped", "last_value": RESULTS / "tsfm" / "controls_gapped"}
-EXPORT_PREFIX = {"chronos2": "chronos2_gapped", "last_value": "last_value_gapped"}
-LABELS = {"chronos2": "Chronos-2", "last_value": "Last value"}
+OUT_DIRS = {"chronos2": RESULTS / "tsfm" / "chronos2_gapped", "last_value": RESULTS / "tsfm" / "controls_gapped",
+            "chronos2_ft": RESULTS / "tsfm" / "chronos2_gapped_ft"}
+EXPORT_PREFIX = {"chronos2": "chronos2_gapped", "last_value": "last_value_gapped", "chronos2_ft": "chronos2_gapped_ft"}
+LABELS = {"chronos2": "Chronos-2", "last_value": "Last value", "chronos2_ft": "Chronos-2 fine-tuned"}
+FINETUNED_DIR = RESULTS / "tsfm" / "chronos2_finetuned"   # finetune_swat_chronos2_gapped.py
 ERRORS_DIR = RESULTS / "drift" / "sensor_errors"
 SMOKE_DIR = RESULTS / "tsfm_smoke"
 SWAPS = {"swap": RESULTS / "injection" / "nonlinear_swap",
@@ -172,12 +181,25 @@ def save_npy(path, array):
     replace_file(tmp, path)
 
 
-def make_forecaster(args):
+def finetuned_checkpoint(arm, context):
+    """The checkpoint finetune_swat_chronos2_gapped.py selected for this arm and context."""
+    selected = FINETUNED_DIR / f"{arm}_I{context}" / "selected.json"
+    if not selected.exists():
+        raise SystemExit(f"{rel(selected)} is missing: fine-tune first with\n    python experiments/tsfm/"
+                         f"finetune_swat_chronos2_gapped.py --arms {arm} --context {context}")
+    return selected.parent / json.loads(selected.read_text())["checkpoint"]
+
+
+def make_forecaster(args, arm=None):
+    """The forecaster for a run; a fine-tuned one belongs to one arm (its tasks)."""
     if args.forecaster == "last_value":
         forecaster = LastValueTargetForecaster()
         forecaster.dtype, forecaster.batch_size, forecaster.device = "float32", None, "cpu (numpy)"
         return forecaster
     from ics_tsfm.models.tsfm.chronos2 import Chronos2Forecaster
+    if args.forecaster == "chronos2_ft":
+        return Chronos2Forecaster(batch_size=args.batch_series, dtype=args.dtype,
+                                  model_id=finetuned_checkpoint(arm, args.context), revision=None)
     return Chronos2Forecaster(batch_size=args.batch_series, dtype=args.dtype)
 
 
@@ -353,6 +375,9 @@ def pack(args):
     path = REPO_ROOT / f"{EXPORT_PREFIX[args.forecaster]}_lab.zip"
     files = sorted(p for p in root.rglob("*") if p.is_file() and not any(part.startswith("cache_") for part in
                                                                           p.relative_to(root).parts))
+    if args.forecaster == "chronos2_ft":   # the fine-tuning logs too; the checkpoints stay on the lab
+        files += sorted(p for p in FINETUNED_DIR.rglob("*") if p.suffix in (".json", ".txt")
+                        and "finetuned-ckpt" not in p.parts)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for p in files:
             z.write(p, rel(p))
@@ -545,16 +570,18 @@ def main():
           f"{split.test.shape[0]:,} Attack rows, {len(sensor_targets(split.columns))} sensors judged")
 
     if args.smoke:
+        if args.forecaster == "chronos2_ft":
+            raise SystemExit("--smoke times the zero-shot model; finetune_swat_chronos2_gapped.py --smoke covers fine-tuning")
         run_smoke(split, args)
         return
     deadline = stop_time(args.max_hours, args.stop_at)
     if deadline is not None:
         print(f"Will stop cleanly by about {time.strftime('%Y-%m-%d %H:%M', time.localtime(deadline))} "
               "(the chunk in progress finishes first: at most a few minutes)")
-    forecaster = make_forecaster(args)
+    forecaster = None if args.forecaster == "chronos2_ft" else make_forecaster(args)
     try:
         for arm in args.arms:
-            run_arm(split, raw_labels, forecaster, arm, args, deadline)
+            run_arm(split, raw_labels, forecaster or make_forecaster(args, arm), arm, args, deadline)
     except TimeLimitReached as stop:
         print(f"\nSTOPPED: {stop}. Everything finished so far is saved.\n"
               f"To continue later, run exactly the same command again:\n"
